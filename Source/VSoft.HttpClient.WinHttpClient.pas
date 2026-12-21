@@ -48,12 +48,20 @@ type
     FEnableTLS1_3 : boolean;
     FEnableCertificateRevocationCheck : boolean;
     FAllowSelfSignedCertificates : boolean;
+    //normalised, see SetCertificateFingerprints
+    FCertificateFingerprints : string;
+    FLastServerCertificateFingerprint : string;
+    //set by the callback when the server was rejected because of FCertificateFingerprints
+    FPinCheckFailed : boolean;
+    FRejectedFingerprint : string;
     FLastStatusCode : DWORD;
     FProxyAuthScheme : DWORD;
 
     FData : Pointer;
     FDataLength : DWORD;
     FRequestLock : TCriticalSection;
+    FCloseLock : TCriticalSection;
+    FRequestHandleClosed : boolean;
 
   protected
     procedure OnHTTPCallback(hInternet: HINTERNET; dwInternetStatus: DWORD; lpvStatusInformation: Pointer; dwStatusInformationLength: DWORD);
@@ -68,6 +76,11 @@ type
 
     function ConfigureWinHttpRequest(hRequest : HINTERNET; const request : IHttpRequest) : DWORD;
 
+    procedure CloseRequestHandle(hRequest : HINTERNET);
+    function ReadServerCertificateFingerprint(hRequest : HINTERNET; out fingerprint : string) : DWORD;
+    function CheckServerCertificate(hRequest : HINTERNET) : boolean;
+    procedure RaiseIfPinCheckFailed;
+
     function ChooseAuth(dwSupportedSchemes : DWORD) : DWORD;
     function ChooseProxyAuth(dwSupportedSchemes : DWORD) : DWORD;
 
@@ -75,6 +88,10 @@ type
 
     function GetAllowSelfSignedCertificates : boolean;
     procedure SetAllowSelfSignedCertificates(const value : boolean);
+
+    function GetCertificateFingerprints : string;
+    procedure SetCertificateFingerprints(const value : string);
+    function GetLastServerCertificateFingerprint : string;
 
     function GetBaseUri : string;
     procedure SetBaseUri(const value : string);
@@ -279,7 +296,8 @@ begin
       exit(GetLastError);
   end;
 
-  if FAllowSelfSignedCertificates then
+  //when there are pinned fingerprints, CheckServerCertificate replaces the validation that this turns off.
+  if FAllowSelfSignedCertificates or (FCertificateFingerprints <> '') then
   begin
     option := SECURITY_FLAG_IGNORE_UNKNOWN_CA +
               SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE +
@@ -322,6 +340,7 @@ begin
   FWaitEvent := TEvent.Create(nil, false, false, '');
   FRequestClosedEvent := TEvent.Create(nil, true, false, '');
   FRequestLock := TCriticalSection.Create;
+  FCloseLock := TCriticalSection.Create;
   FEnableTLS1_3 := false;
 end;
 
@@ -342,6 +361,7 @@ begin
   FWaitEvent.Free;
   FRequestClosedEvent.Free;
   FRequestLock.Free;
+  FCloseLock.Free;
 
   inherited;
 end;
@@ -372,6 +392,16 @@ end;
 function THttpClient.GetAuthType: THttpAuthType;
 begin
   result := FAuthTyp;
+end;
+
+function THttpClient.GetCertificateFingerprints: string;
+begin
+  result := FCertificateFingerprints;
+end;
+
+function THttpClient.GetLastServerCertificateFingerprint: string;
+begin
+  result := FLastServerCertificateFingerprint;
 end;
 
 function THttpClient.GetBaseUri: string;
@@ -655,14 +685,125 @@ begin
     exit(GetLastError);
 end;
 
+//Called by Send when it has finished with the request, and by the callback to stop a request from being sent. The lock
+//is held while closing (rather than just using a flag) because the callback must not return to winhttp until the handle
+//really is closed, even when it is Send that is closing it because of a cancellation or timeout.
+procedure THttpClient.CloseRequestHandle(hRequest: HINTERNET);
+begin
+  FCloseLock.Enter;
+  try
+    if FRequestHandleClosed then
+      exit;
+    FRequestHandleClosed := true;
+    WinHttpCloseHandle(hRequest);
+  finally
+    FCloseLock.Leave;
+  end;
+end;
+
+//returns a winhttp error code, fingerprint is empty if the certificate could not be read.
+function THttpClient.ReadServerCertificateFingerprint(hRequest: HINTERNET; out fingerprint: string): DWORD;
+var
+  certContext : PCertContext;
+  size : DWORD;
+  hash : TBytes;
+  i : integer;
+begin
+  fingerprint := '';
+  certContext := nil;
+  size := SizeOf(certContext);
+  if not WinHttpQueryOption(hRequest, WINHTTP_OPTION_SERVER_CERT_CONTEXT, certContext, size) then
+    exit(GetLastError);
+  if certContext = nil then
+    exit(ERROR_WINHTTP_INTERNAL_ERROR);
+  try
+    if not TryGetCertificateHashProperty(certContext, hash) then
+      if not TryHashEncodedCertificate(certContext, hash) then
+        exit(ERROR_WINHTTP_INTERNAL_ERROR);
+  finally
+    CertFreeCertificateContext(certContext);
+  end;
+  for i := 0 to Length(hash) - 1 do
+  begin
+    if i > 0 then
+      fingerprint := fingerprint + ':';
+    fingerprint := fingerprint + IntToHex(hash[i], 2);
+  end;
+  result := ERROR_SUCCESS;
+end;
+
+//the request url changes when winhttp follows a redirect.
+function IsSecureUrl(hRequest : HINTERNET) : boolean;
+var
+  url : string;
+  size : DWORD;
+begin
+  size := 0;
+  WinHttpQueryOption(hRequest, WINHTTP_OPTION_URL, nil^, size);
+  if size < SizeOf(Char) then
+    exit(false);
+  SetLength(url, size div SizeOf(Char));
+  result := WinHttpQueryOption(hRequest, WINHTTP_OPTION_URL, PChar(url)^, size) and StartsText('https://', url);
+end;
+
+//returns false if the request must not be sent to the server.
+function THttpClient.CheckServerCertificate(hRequest: HINTERNET): boolean;
+var
+  error : DWORD;
+  fingerprint : string;
+begin
+  //an exception must not get back to _HTTPCallback, it would be swallowed and then winhttp would send the request.
+  try
+    error := ReadServerCertificateFingerprint(hRequest, fingerprint);
+    if error = ERROR_SUCCESS then
+      FLastServerCertificateFingerprint := fingerprint;
+
+    if FCertificateFingerprints = '' then
+      exit(true);
+
+    //There is no TLS session yet when a CONNECT is being sent to a proxy. We get another notification after the
+    //handshake with the server, before the request is sent. Anything else without a certificate is not https.
+    if (error = ERROR_WINHTTP_INCORRECT_HANDLE_STATE) and IsSecureUrl(hRequest) then
+      exit(true);
+
+    FRejectedFingerprint := fingerprint;
+    //both are normalised to the same fixed length format
+    result := (fingerprint <> '') and (Pos(';' + fingerprint + ';', ';' + FCertificateFingerprints + ';') > 0);
+  except
+    result := FCertificateFingerprints = '';
+  end;
+end;
+
+procedure THttpClient.RaiseIfPinCheckFailed;
+begin
+  if FPinCheckFailed then
+    raise EHttpCertificatePinException.Create(FCertificateFingerprints, FRejectedFingerprint);
+end;
+
 procedure THttpClient.OnHTTPCallback(hInternet: HINTERNET; dwInternetStatus: DWORD; lpvStatusInformation: Pointer; dwStatusInformationLength: DWORD);
 var
   dataSize : DWORD;
 begin
   case dwInternetStatus of
 
+    //sent after the TLS handshake but before any of the request is written, for every connection the request uses -
+    //including redirects, authentication retries and connections that are being reused. When this returns winhttp
+    //sends the request, so this is the last chance to stop it.
+    WINHTTP_CALLBACK_STATUS_SENDING_REQUEST :
+    begin
+      if not CheckServerCertificate(hInternet) then
+      begin
+        FPinCheckFailed := true;
+        FWaitEvent.SetEvent; //unblock
+        //This must be last. Send still waits for HANDLE_CLOSING, which winhttp sends after this callback has returned.
+        CloseRequestHandle(hInternet);
+      end;
+    end;
+
     WINHTTP_CALLBACK_STATUS_SECURE_FAILURE :
     begin
+       //the certificate is available here even though winhttp rejected it.
+       ReadServerCertificateFingerprint(hInternet, FLastServerCertificateFingerprint);
        //capture the specific cert failure bit flags. WinHTTP will still follow up
        //with a REQUEST_ERROR (ERROR_WINHTTP_SECURE_FAILURE), so do NOT signal here.
        FSecureFailureFlags := PDWORD(lpvStatusInformation)^;
@@ -865,6 +1006,10 @@ begin
     FProxyAuthScheme := 0;
     FLastReceiveBlockSize := 0;
     FBytesWritten := 0;
+    FLastServerCertificateFingerprint := '';
+    FPinCheckFailed := false;
+    FRejectedFingerprint := '';
+    FRequestHandleClosed := false;
     FCurrentRequest := request;
     EnsureSession;
     tlsProtocols := WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
@@ -893,6 +1038,10 @@ begin
       FClientError := GetLastError;
       raise EHttpClientException.Create(ClientErrorToString('Error parsing Uri', FClientError), FClientError);
     end;
+
+    //there is no certificate to check without https
+    if (FCertificateFingerprints <> '') and (urlComp.nScheme <> INTERNET_SCHEME_HTTPS) then
+      raise EHttpCertificatePinException.Create(FCertificateFingerprints, '');
 
     SetString(host, urlComp.lpszHostName, urlComp.dwHostNameLength);
 
@@ -949,7 +1098,8 @@ begin
         raise EHttpClientException.Create(ClientErrorToString('Error setting request context', FClientError), FClientError);
       end;
 
-      pCallback := WinHttpSetStatusCallback(hRequest, _HTTPCallback, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS + WINHTTP_CALLBACK_FLAG_REDIRECT + WINHTTP_CALLBACK_FLAG_SECURE_FAILURE + WINHTTP_CALLBACK_FLAG_HANDLES, 0);
+      pCallback := WinHttpSetStatusCallback(hRequest, _HTTPCallback, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS + WINHTTP_CALLBACK_FLAG_REDIRECT + WINHTTP_CALLBACK_FLAG_SECURE_FAILURE +
+                                              WINHTTP_CALLBACK_FLAG_HANDLES + WINHTTP_CALLBACK_FLAG_SEND_REQUEST, 0);
 
       if Assigned(pCallBack) then
         raise Exception.Create('Callback was already set!');
@@ -998,6 +1148,8 @@ begin
       if not bResult then
       begin
         FClientError := GetLastError;
+        //when a connection is reused the callback can run inside WinHttpSendRequest
+        RaiseIfPinCheckFailed;
         raise EHttpClientException.Create(ClientErrorToString('Error sending request', FClientError), FClientError);
       end;
 
@@ -1011,6 +1163,7 @@ begin
         begin
           //wait object triggered - need to check if an error occured
           //if all is ok, then return the response.
+          RaiseIfPinCheckFailed;
           if FClientError <> 0 then
           begin
             errMsg := ClientErrorToString('',FClientError);
@@ -1034,7 +1187,7 @@ begin
         end;
       end;
       finally
-        WinHttpCloseHandle(hRequest);
+        CloseRequestHandle(hRequest); //the callback may have already closed it
         //we are async, so winhttp can still call back after the handle is closed - eg a read that was in flight
         //when we were cancelled or timed out, or a callback that is still running after it signalled us. Wait
         //for HANDLE_CLOSING (always the last callback) before releasing anything the callbacks use - including
@@ -1059,6 +1212,61 @@ end;
 procedure THttpClient.SetAllowSelfSignedCertificates(const value: boolean);
 begin
   FAllowSelfSignedCertificates := value;
+end;
+
+//returns the fingerprint in the same format as LastServerCertificateFingerprint
+function NormaliseFingerprint(const value : string) : string;
+var
+  i : integer;
+  digitCount : integer;
+begin
+  result := '';
+  digitCount := 0;
+  for i := 1 to Length(value) do
+  begin
+    case value[i] of
+      ':', ' ', '-' : continue;
+      '0'..'9', 'A'..'F', 'a'..'f' :
+      begin
+        if (digitCount > 0) and (digitCount mod 2 = 0) then
+          result := result + ':';
+        result := result + UpCase(value[i]);
+        Inc(digitCount);
+      end;
+    else
+      raise EArgumentException.Create('Invalid character in SHA-256 certificate fingerprint : ' + value);
+    end;
+  end;
+  if digitCount <> 64 then
+    raise EArgumentException.Create('A SHA-256 certificate fingerprint must have 64 hex digits : ' + value);
+end;
+
+procedure THttpClient.SetCertificateFingerprints(const value: string);
+var
+  fingerprints : string;
+  startPos : integer;
+  endPos : integer;
+  item : string;
+begin
+  fingerprints := '';
+  startPos := 1;
+  while startPos <= Length(value) do
+  begin
+    endPos := PosEx(';', value, startPos);
+    if endPos = 0 then
+      endPos := Length(value) + 1;
+    item := Trim(Copy(value, startPos, endPos - startPos));
+    startPos := endPos + 1;
+    if item = '' then
+      continue;
+    if fingerprints <> '' then
+      fingerprints := fingerprints + ';';
+    fingerprints := fingerprints + NormaliseFingerprint(item);
+  end;
+  //only an empty string turns pinning off, not a value that turns out to have nothing in it.
+  if (fingerprints = '') and (value <> '') then
+    raise EArgumentException.Create('No SHA-256 certificate fingerprint found in "' + value + '"');
+  FCertificateFingerprints := fingerprints;
 end;
 
 procedure THttpClient.SetAuthType(const value: THttpAuthType);

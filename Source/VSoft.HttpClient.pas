@@ -209,6 +209,11 @@ type
     function GetAllowSelfSignedCertificates : boolean;
     procedure SetAllowSelfSignedCertificates(const value : boolean);
 
+    function GetCertificateFingerprints : string;
+    procedure SetCertificateFingerprints(const value : string);
+
+    function GetLastServerCertificateFingerprint : string;
+
     function GetBaseUri : string;
     procedure SetBaseUri(const value : string);
 
@@ -277,6 +282,18 @@ type
     function Send(const request : IHttpRequest; const cancellationToken : ICancellationToken = nil) : IHttpResponse;
 
     property AllowSelfSignedCertificates : boolean read GetAllowSelfSignedCertificates write SetAllowSelfSignedCertificates;
+
+    //Certificate pinning. One or more SHA-256 certificate fingerprints separated by ';'. When this is not empty only
+    //a server that presents one of these certificates is accepted, any other server causes a
+    //EHttpCertificatePinException before any of the request is sent to it. The pin replaces the normal certificate
+    //validation, so self-signed certificates are fine, and it takes precedence over AllowSelfSignedCertificates.
+    //Case, colons, spaces and hyphens are ignored when setting. Raises EArgumentException if the value is malformed.
+    property CertificateFingerprints : string read GetCertificateFingerprints write SetCertificateFingerprints;
+    //The SHA-256 fingerprint (uppercase, colon separated) of the certificate that the server presented for the last
+    //request. Set whether or not pinning is used, and also when the certificate was rejected. Empty if the last
+    //request did not get as far as receiving a certificate, or did not use https.
+    property LastServerCertificateFingerprint : string read GetLastServerCertificateFingerprint;
+
     property AuthType   : THttpAuthType read GetAuthType write SetAuthType;
     property BaseUri    : string read GetBaseUri write SetBaseUri;
     property UserAgent  : string read GetUserAgent write SetUserAgent;
@@ -325,6 +342,19 @@ type
   public
     constructor Create(const message : string; const errorCode : NativeUInt);reintroduce;
     property ErrorCode : NativeUInt read FError;
+  end;
+
+  //Raised when IHttpClient.CertificateFingerprints is set and the server did not present one of those certificates.
+  EHttpCertificatePinException = class(EHttpClientException)
+  private
+    FExpectedFingerprints : string;
+    FActualFingerprint : string;
+  public
+    constructor Create(const expectedFingerprints : string; const actualFingerprint : string);reintroduce;
+    //the pinned fingerprints, separated by ';'
+    property ExpectedFingerprints : string read FExpectedFingerprints;
+    //empty if there was no certificate, ie the connection was not https.
+    property ActualFingerprint : string read FActualFingerprint;
   end;
 
 
@@ -542,6 +572,23 @@ constructor EHttpClientException.Create(const message: string; const errorCode: 
 begin
   inherited Create(message);
   FError := errorCode;
+end;
+
+{ EHttpCertificatePinException }
+
+constructor EHttpCertificatePinException.Create(const expectedFingerprints, actualFingerprint: string);
+var
+  actual : string;
+begin
+  if actualFingerprint <> '' then
+    actual := 'The server presented a certificate with the SHA-256 fingerprint ' + actualFingerprint
+  else
+    actual := 'The server did not present a certificate';
+  inherited Create('The server certificate does not match the pinned certificate. ' + actual +
+                   ', expected ' + StringReplace(expectedFingerprints, ';', ' or ', [rfReplaceAll]) + '.',
+                   ERROR_WINHTTP_SECURE_FAILURE);
+  FExpectedFingerprints := expectedFingerprints;
+  FActualFingerprint := actualFingerprint;
 end;
 
 end.

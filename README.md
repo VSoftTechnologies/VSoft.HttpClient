@@ -8,3 +8,57 @@ Supports canceling requests via VSoft.CancellationToken (dependency).
 
 Works with Delphi XE2 or later.
 
+## Certificate pinning
+
+Use certificate pinning to talk to a server that has a self-signed certificate, without accepting every other certificate as well. Set `CertificateFingerprints` to the SHA-256 fingerprint of the certificate that you trust:
+
+```delphi
+var
+  client : IHttpClient;
+  response : IHttpResponse;
+begin
+  client := THttpClientFactory.CreateClient('https://proxmox.local:8006');
+  client.CertificateFingerprints := '3F:A1:...:9C'; //all 32 bytes, as shown by the server
+  try
+    response := client.Get(client.CreateRequest('/api2/json/version').WithHeader('Authorization', token));
+  except
+    on E : EHttpCertificatePinException do
+      Writeln('Expected ' + E.ExpectedFingerprints + ' but the server has ' + E.ActualFingerprint);
+  end;
+end;
+```
+
+* Separate fingerprints with `;` to accept more than one certificate, for example while a certificate is being replaced.
+* Case, colons, spaces and hyphens are ignored. A value that is not a SHA-256 fingerprint raises `EArgumentException`. Only an empty string turns pinning off.
+* The fingerprint is checked after the TLS handshake and before the request is sent. If it does not match, the connection is closed and `EHttpCertificatePinException` is raised. The server does not receive the url, headers or body.
+* Every connection is checked, including redirects and reused connections. To follow a redirect to another server, pin the certificate of that server too.
+* A `http` url, or a redirect to one, always fails when there is a pin, because there is no certificate to check.
+
+### Pinning and AllowSelfSignedCertificates
+
+| CertificateFingerprints | AllowSelfSignedCertificates | Accepted certificates |
+| --- | --- | --- |
+| empty | false | Certificates that Windows trusts, for the correct host name |
+| empty | true | **Any certificate**. An attacker who can intercept the connection can read everything, including credentials |
+| set | false or true | Only the pinned certificates |
+
+A pin replaces the normal validation, so a pinned certificate can be self-signed, expired or issued for another host name. You do not need `AllowSelfSignedCertificates` with a pin, and it does not weaken the pin.
+
+### Getting the fingerprint
+
+After a request, `LastServerCertificateFingerprint` has the fingerprint of the certificate that the server presented. It is also set when the certificate was rejected, so you can get the fingerprint for the user to check without accepting the certificate:
+
+```delphi
+  try
+    client.Get(client.CreateRequest('/'));
+  except
+    on E : EHttpClientException do
+      if (E.ErrorCode = ERROR_WINHTTP_SECURE_FAILURE) and //declared in VSoft.WinHttp.Api
+         UserAcceptsFingerprint(client.LastServerCertificateFingerprint) then
+        client.CertificateFingerprints := client.LastServerCertificateFingerprint;
+  end;
+```
+
+If you use `AllowSelfSignedCertificates` for this first request, do not send credentials with it. The user must compare the fingerprint with the one shown by the server itself, otherwise they might accept the certificate of an attacker.
+
+The value is cleared at the start of each request, and stays empty if no certificate was received.

@@ -98,6 +98,7 @@
             <MainSource>MainSource</MainSource>
         </DelphiCompile>
         <DCCReference Include="VSoftHttpClientTests.pas"/>
+        <DCCReference Include="VSoft.HttpClient.Tests.TlsServer.pas"/>
         <DCCReference Include="..\Source\VSoft.HttpClient.Headers.pas"/>
         <DCCReference Include="..\Source\VSoft.HttpClient.MultipartFormData.pas"/>
         <DCCReference Include="..\Source\VSoft.HttpClient.pas"/>

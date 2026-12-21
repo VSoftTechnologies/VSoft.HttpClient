@@ -21,7 +21,7 @@ unit VSoft.WinHttp.Api;
 
 interface
 
-uses Winapi.Windows, Winapi.Winsock2;
+uses System.SysUtils, Winapi.Windows, Winapi.Winsock2;
 
 //
 // types
@@ -993,13 +993,98 @@ const
 
   WINHTTP_ERROR_LAST = WINHTTP_ERROR_BASE + 186;
 
+//
+// certificate functions, for use with WINHTTP_OPTION_SERVER_CERT_CONTEXT
+//
+
+type
+  CERT_CONTEXT = record
+    dwCertEncodingType : DWORD;
+    pbCertEncoded : PByte;
+    cbCertEncoded : DWORD;
+    pCertInfo : Pointer;
+    hCertStore : Pointer;
+  end;
+  TCertContext = CERT_CONTEXT;
+  PCertContext = ^TCertContext;
+
+const
+  CERT_SHA256_HASH_PROP_ID = 107;
+
+function CertFreeCertificateContext(certContext: PCertContext): BOOL; stdcall;
+
+function CertGetCertificateContextProperty(certContext: PCertContext; dwPropId: DWORD; pvData: Pointer; var pcbData: DWORD): BOOL; stdcall;
+
+//Two ways to get the SHA-256 hash of a certificate. The property is calculated by windows. Microsoft do not document
+//which version of windows it first appeared in, so hash the encoded certificate if it is not available.
+function TryGetCertificateHashProperty(const certContext : PCertContext; out hash : TBytes) : boolean;
+function TryHashEncodedCertificate(const certContext : PCertContext; out hash : TBytes) : boolean;
 
 implementation
 
 const
   WinHttpDLL = 'winhttp.dll';
+  Crypt32DLL = 'crypt32.dll';
+  BCryptDLL = 'bcrypt.dll';
+
+  cSha256HashSize = 32;
 
 {$WARN SYMBOL_PLATFORM OFF}
+
+function CertFreeCertificateContext; external Crypt32DLL name 'CertFreeCertificateContext';
+function CertGetCertificateContextProperty; external Crypt32DLL name 'CertGetCertificateContextProperty';
+
+//delayed as these are only needed when the certificate property is not available.
+function BCryptOpenAlgorithmProvider(out hAlgorithm: Pointer; pszAlgId: LPCWSTR; pszImplementation: LPCWSTR; dwFlags: ULONG): Integer; stdcall; external BCryptDLL name 'BCryptOpenAlgorithmProvider' delayed;
+function BCryptCloseAlgorithmProvider(hAlgorithm: Pointer; dwFlags: ULONG): Integer; stdcall; external BCryptDLL name 'BCryptCloseAlgorithmProvider' delayed;
+function BCryptGetProperty(hObject: Pointer; pszProperty: LPCWSTR; pbOutput: Pointer; cbOutput: ULONG; out pcbResult: ULONG; dwFlags: ULONG): Integer; stdcall; external BCryptDLL name 'BCryptGetProperty' delayed;
+function BCryptCreateHash(hAlgorithm: Pointer; out hHash: Pointer; pbHashObject: Pointer; cbHashObject: ULONG; pbSecret: Pointer; cbSecret: ULONG; dwFlags: ULONG): Integer; stdcall; external BCryptDLL name 'BCryptCreateHash' delayed;
+function BCryptHashData(hHash: Pointer; pbInput: Pointer; cbInput: ULONG; dwFlags: ULONG): Integer; stdcall; external BCryptDLL name 'BCryptHashData' delayed;
+function BCryptFinishHash(hHash: Pointer; pbOutput: Pointer; cbOutput: ULONG; dwFlags: ULONG): Integer; stdcall; external BCryptDLL name 'BCryptFinishHash' delayed;
+function BCryptDestroyHash(hHash: Pointer): Integer; stdcall; external BCryptDLL name 'BCryptDestroyHash' delayed;
+
+function TryGetCertificateHashProperty(const certContext : PCertContext; out hash : TBytes) : boolean;
+var
+  size : DWORD;
+begin
+  size := cSha256HashSize;
+  SetLength(hash, size);
+  result := CertGetCertificateContextProperty(certContext, CERT_SHA256_HASH_PROP_ID, @hash[0], size) and (size = cSha256HashSize);
+  if not result then
+    SetLength(hash, 0);
+end;
+
+function TryHashEncodedCertificate(const certContext : PCertContext; out hash : TBytes) : boolean;
+var
+  algorithm : Pointer;
+  hashHandle : Pointer;
+  hashObject : TBytes;
+  objectSize : DWORD;
+  size : ULONG;
+begin
+  result := false;
+  SetLength(hash, 0);
+  if BCryptOpenAlgorithmProvider(algorithm, 'SHA256', nil, 0) <> 0 then
+    exit;
+  try
+    if BCryptGetProperty(algorithm, 'ObjectLength', @objectSize, SizeOf(objectSize), size, 0) <> 0 then
+      exit;
+    SetLength(hashObject, objectSize);
+    if BCryptCreateHash(algorithm, hashHandle, @hashObject[0], objectSize, nil, 0, 0) <> 0 then
+      exit;
+    try
+      SetLength(hash, cSha256HashSize);
+      result := (BCryptHashData(hashHandle, certContext^.pbCertEncoded, certContext^.cbCertEncoded, 0) = 0) and
+                (BCryptFinishHash(hashHandle, @hash[0], cSha256HashSize, 0) = 0);
+      if not result then
+        SetLength(hash, 0);
+    finally
+      BCryptDestroyHash(hashHandle);
+    end;
+  finally
+    BCryptCloseAlgorithmProvider(algorithm, 0);
+  end;
+end;
 function WinHttpAddRequestHeaders; external WinHttpDLL name 'WinHttpAddRequestHeaders';
 function WinHttpCheckPlatform; external WinHttpDLL name 'WinHttpCheckPlatform';
 function WinHttpCloseHandle; external WinHttpDLL name 'WinHttpCloseHandle';

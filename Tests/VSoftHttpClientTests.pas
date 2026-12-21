@@ -4,7 +4,9 @@ interface
 
 uses
   DUnitX.TestFramework,
-  VSoft.HttpClient;
+  VSoft.CancellationToken,
+  VSoft.HttpClient,
+  VSoft.HttpClient.Tests.TlsServer;
 
 type
   //These tests hit live endpoints and are disabled by default - they are kept for
@@ -301,15 +303,110 @@ type
     procedure SetBaseUriUpdatesBaseUri;
   end;
 
+  //certificate pinning tests. These use loopback servers with self-signed certificates, so they do not need a network.
+  [TestFixture]
+  TCertificatePinningTests = class
+  private
+    FCertificate : TTestCertificate;
+    FOtherCertificate : TTestCertificate;
+    FServer : TLoopbackServer;
+    FOtherServer : TLoopbackServer;
+    function NewClient(const server : TLoopbackServer; const fingerprints : string) : IHttpClient;
+    function NewSecretRequest(const client : IHttpClient) : IHttpRequest;
+    procedure AssertGetSucceeds(const client : IHttpClient);
+    //sends the request and checks that it fails with a EHttpCertificatePinException
+    procedure AssertPinFailure(const client : IHttpClient; const request : IHttpRequest; const expected : string; const actual : string);
+    //call this after a request to a server that should have been rejected.
+    procedure AssertNothingSent(const server : TLoopbackServer);
+    procedure AssertFails(const client : IHttpClient; const request : IHttpRequest; const errorCode : NativeUInt; const token : ICancellationToken = nil);
+  public
+    [SetupFixture]
+    procedure SetupFixture;
+    [TearDownFixture]
+    procedure TearDownFixture;
+    [Setup]
+    procedure Setup;
+    [TearDown]
+    procedure TearDown;
+
+    [Test]
+    procedure FingerprintsDefaultToEmpty;
+    [Test]
+    procedure FingerprintsAreNormalised;
+    [Test]
+    procedure FingerprintsCanBeCleared;
+    [Test]
+    procedure MalformedFingerprintsAreRejected;
+    [Test]
+    procedure RejectedFingerprintsLeaveExistingPin;
+    [Test]
+    procedure BothHashMethodsMatch;
+
+    [Test]
+    procedure MatchingPinSucceeds;
+    [Test]
+    procedure MatchOnSecondPinSucceeds;
+    [Test]
+    procedure MismatchedPinRaises;
+    [Test]
+    procedure MismatchSendsNoRequestBytes;
+    [Test]
+    procedure MismatchOnPostSendsNoRequestBytes;
+    [Test]
+    procedure MismatchWinsOverAllowSelfSigned;
+    [Test]
+    procedure RepeatedMismatchIsReliable;
+    [Test]
+    procedure ClientIsUsableAfterMismatch;
+
+    [Test]
+    procedure LastFingerprintIsSetWhenPinned;
+    [Test]
+    procedure LastFingerprintIsSetWithoutPinning;
+    [Test]
+    procedure LastFingerprintIsSetWhenValidationFails;
+    [Test]
+    procedure LastFingerprintIsClearedByNextRequest;
+
+    [Test]
+    procedure KeepAliveRequestIsChecked;
+    [Test]
+    procedure KeepAliveConnectionIsRejectedWhenPinChanges;
+    [Test]
+    procedure ReconnectWithOtherCertificateIsRejected;
+    [Test]
+    procedure RedirectToOtherCertificateIsRejected;
+    [Test]
+    procedure RedirectToOtherPinnedCertificateSucceeds;
+    [Test]
+    procedure RedirectToHttpIsRejected;
+    [Test]
+    procedure HttpIsRejected;
+
+    [Test]
+    procedure MatchingPinThroughProxySucceeds;
+    [Test]
+    procedure MatchingPinThroughAuthenticatingProxySucceeds;
+    [Test]
+    procedure MismatchThroughProxySendsNoRequestBytes;
+
+    [Test]
+    procedure CancellationWorksWithPinning;
+    [Test]
+    procedure TimeoutWorksWithPinning;
+    [Test]
+    procedure CancellationDuringMismatchSendsNoRequestBytes;
+  end;
+
 implementation
 
 uses
+  WinApi.Windows,
   WinApi.ActiveX,
   System.SysUtils,
   System.StrUtils,
   System.Classes,
   System.IOUtils,
-  VSoft.CancellationToken,
   VSoft.Uri,
   VSoft.WinHttp.Api,
   VSoft.HttpClient.Response,
@@ -1827,6 +1924,626 @@ begin
 end;
 
 
+//------------------------------------------------------------------------------
+// TCertificatePinningTests
+//------------------------------------------------------------------------------
+
+const
+  cSecret = 'PVEAPIToken=user@pam!test=super-secret';
+
+type
+  TCancelThread = class(TThread)
+  private
+    FServer : TLoopbackServer;
+    FSource : ICancellationTokenSource;
+    FCancelOnHandshake : boolean;
+  protected
+    procedure Execute;override;
+  end;
+
+procedure TCancelThread.Execute;
+var
+  start : Cardinal;
+begin
+  if FCancelOnHandshake then
+  begin
+    //no sleep, so that this is as close as possible to the client checking the certificate.
+    start := GetTickCount;
+    while (FServer.HandshakeCount = 0) and (GetTickCount - start < 5000) do
+      ;
+  end
+  else
+    FServer.WaitForRequests(1);
+  FSource.Cancel;
+end;
+
+procedure TCertificatePinningTests.SetupFixture;
+begin
+  FCertificate := TTestCertificate.Create('127.0.0.1');
+  FOtherCertificate := TTestCertificate.Create('other');
+end;
+
+procedure TCertificatePinningTests.TearDownFixture;
+begin
+  FreeAndNil(FCertificate);
+  FreeAndNil(FOtherCertificate);
+end;
+
+procedure TCertificatePinningTests.Setup;
+begin
+  FServer := TLoopbackServer.Create(FCertificate);
+  FOtherServer := TLoopbackServer.Create(FOtherCertificate);
+end;
+
+procedure TCertificatePinningTests.TearDown;
+begin
+  FreeAndNil(FServer);
+  FreeAndNil(FOtherServer);
+end;
+
+function TCertificatePinningTests.NewClient(const server: TLoopbackServer; const fingerprints: string): IHttpClient;
+begin
+  result := THttpClientFactory.CreateClient(server.BaseUri);
+  result.ConnectionTimeout := 10000;
+  result.SendTimeout := 10000;
+  result.ResponseTimeout := 10000;
+  result.CertificateFingerprints := fingerprints;
+end;
+
+function TCertificatePinningTests.NewSecretRequest(const client: IHttpClient): IHttpRequest;
+begin
+  result := client.CreateRequest('/api2/json/version').WithHeader('Authorization', cSecret);
+end;
+
+procedure TCertificatePinningTests.AssertGetSucceeds(const client: IHttpClient);
+var
+  response : IHttpResponse;
+begin
+  response := client.Get(NewSecretRequest(client));
+  Assert.AreEqual<integer>(200, response.StatusCode);
+  Assert.AreEqual('ok', response.Response);
+end;
+
+procedure TCertificatePinningTests.AssertPinFailure(const client: IHttpClient; const request: IHttpRequest; const expected, actual: string);
+var
+  raised : boolean;
+begin
+  raised := false;
+  try
+    client.Send(request);
+  except
+    on E : EHttpCertificatePinException do
+    begin
+      raised := true;
+      Assert.AreEqual(expected, E.ExpectedFingerprints, 'ExpectedFingerprints');
+      Assert.AreEqual(actual, E.ActualFingerprint, 'ActualFingerprint');
+      Assert.IsTrue(E.ErrorCode = ERROR_WINHTTP_SECURE_FAILURE, 'ErrorCode');
+      Assert.IsTrue(ContainsStr(E.Message, StringReplace(expected, ';', ' or ', [rfReplaceAll])), E.Message);
+      Assert.IsTrue(ContainsStr(E.Message, actual) or (actual = ''), E.Message);
+    end;
+  end;
+  Assert.IsTrue(raised, 'EHttpCertificatePinException was not raised');
+end;
+
+procedure TCertificatePinningTests.AssertNothingSent(const server: TLoopbackServer);
+begin
+  Assert.IsTrue(server.WaitForFinishedConnections(1), 'the client did not close the connection');
+  //without a completed handshake there would be no proof that the client had the chance to send anything.
+  Assert.AreEqual<integer>(1, server.HandshakeCount, 'handshakes');
+  Assert.AreEqual('', server.PlainReceived, 'decrypted bytes received by the server');
+  Assert.IsFalse(server.ReceivedApplicationData, 'the server received application data');
+end;
+
+procedure TCertificatePinningTests.AssertFails(const client: IHttpClient; const request: IHttpRequest; const errorCode: NativeUInt; const token: ICancellationToken);
+var
+  raised : boolean;
+begin
+  raised := false;
+  try
+    client.Send(request, token);
+  except
+    on E : EHttpClientException do
+    begin
+      raised := true;
+      Assert.AreEqual<NativeUInt>(errorCode, E.ErrorCode, E.Message);
+    end;
+  end;
+  Assert.IsTrue(raised, 'EHttpClientException was not raised');
+end;
+
+procedure TCertificatePinningTests.FingerprintsDefaultToEmpty;
+var
+  client : IHttpClient;
+begin
+  client := THttpClientFactory.CreateClient('https://localhost');
+  Assert.AreEqual('', client.CertificateFingerprints);
+  Assert.AreEqual('', client.LastServerCertificateFingerprint);
+end;
+
+procedure TCertificatePinningTests.FingerprintsAreNormalised;
+var
+  client : IHttpClient;
+  plain : string;
+begin
+  client := THttpClientFactory.CreateClient('https://localhost');
+  plain := StringReplace(FCertificate.Fingerprint, ':', '', [rfReplaceAll]);
+
+  client.CertificateFingerprints := FCertificate.Fingerprint;
+  Assert.AreEqual(FCertificate.Fingerprint, client.CertificateFingerprints, 'as is');
+  client.CertificateFingerprints := LowerCase(FCertificate.Fingerprint);
+  Assert.AreEqual(FCertificate.Fingerprint, client.CertificateFingerprints, 'lower case');
+  client.CertificateFingerprints := plain;
+  Assert.AreEqual(FCertificate.Fingerprint, client.CertificateFingerprints, 'no colons');
+  client.CertificateFingerprints := ' ' + StringReplace(FCertificate.Fingerprint, ':', ' ', [rfReplaceAll]) + ' ';
+  Assert.AreEqual(FCertificate.Fingerprint, client.CertificateFingerprints, 'spaces');
+  client.CertificateFingerprints := StringReplace(FCertificate.Fingerprint, ':', '-', [rfReplaceAll]);
+  Assert.AreEqual(FCertificate.Fingerprint, client.CertificateFingerprints, 'hyphens');
+  client.CertificateFingerprints := plain + ' ; ' + LowerCase(FOtherCertificate.Fingerprint) + ';';
+  Assert.AreEqual(FCertificate.Fingerprint + ';' + FOtherCertificate.Fingerprint, client.CertificateFingerprints, 'two');
+end;
+
+procedure TCertificatePinningTests.FingerprintsCanBeCleared;
+var
+  client : IHttpClient;
+begin
+  client := THttpClientFactory.CreateClient('https://localhost');
+  client.CertificateFingerprints := FCertificate.Fingerprint;
+  client.CertificateFingerprints := '';
+  Assert.AreEqual('', client.CertificateFingerprints);
+end;
+
+procedure TCertificatePinningTests.MalformedFingerprintsAreRejected;
+var
+  client : IHttpClient;
+  good : string;
+
+  procedure CheckRejected(const value : string; const description : string);
+  var
+    raised : boolean;
+  begin
+    raised := false;
+    try
+      client.CertificateFingerprints := value;
+    except
+      on E : EArgumentException do
+        raised := true;
+    end;
+    Assert.IsTrue(raised, description);
+  end;
+
+begin
+  client := THttpClientFactory.CreateClient('https://localhost');
+  good := FCertificate.Fingerprint;
+  CheckRejected('nonsense', 'not hex');
+  CheckRejected(Copy(good, 1, Length(good) - 1), 'one digit short');
+  CheckRejected(good + 'A', 'one digit long');
+  CheckRejected('G' + Copy(good, 2, MaxInt), 'invalid digit');
+  CheckRejected('AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD', 'SHA-1');
+  CheckRejected(good + ';nonsense', 'second is malformed');
+  CheckRejected(good + ',' + good, 'wrong separator');
+  //these must not be mistaken for an empty value, that would silently turn pinning off.
+  CheckRejected(' ', 'blank');
+  CheckRejected(';', 'separator only');
+  CheckRejected(':', 'colon only');
+end;
+
+procedure TCertificatePinningTests.RejectedFingerprintsLeaveExistingPin;
+var
+  client : IHttpClient;
+begin
+  client := THttpClientFactory.CreateClient('https://localhost');
+  client.CertificateFingerprints := FCertificate.Fingerprint;
+  try
+    client.CertificateFingerprints := FOtherCertificate.Fingerprint + ';nonsense';
+  except
+    on E : EArgumentException do
+      ;//expected
+  end;
+  Assert.AreEqual(FCertificate.Fingerprint, client.CertificateFingerprints);
+end;
+
+procedure TCertificatePinningTests.BothHashMethodsMatch;
+
+  function ToFingerprint(const hash : TBytes) : string;
+  var
+    i : integer;
+  begin
+    result := '';
+    for i := 0 to Length(hash) - 1 do
+      result := result + ':' + IntToHex(hash[i], 2);
+    System.Delete(result, 1, 1);
+  end;
+
+var
+  hash : TBytes;
+begin
+  Assert.IsTrue(TryGetCertificateHashProperty(FCertificate.Context, hash), 'property');
+  Assert.AreEqual(FCertificate.Fingerprint, ToFingerprint(hash), 'property');
+  Assert.IsTrue(TryHashEncodedCertificate(FCertificate.Context, hash), 'encoded');
+  Assert.AreEqual(FCertificate.Fingerprint, ToFingerprint(hash), 'encoded');
+end;
+
+procedure TCertificatePinningTests.MatchingPinSucceeds;
+begin
+  FServer.Start;
+  AssertGetSucceeds(NewClient(FServer, FCertificate.Fingerprint));
+  Assert.IsTrue(ContainsStr(FServer.PlainReceived, 'Authorization: ' + cSecret), FServer.PlainReceived);
+end;
+
+procedure TCertificatePinningTests.MatchOnSecondPinSucceeds;
+begin
+  FServer.Start;
+  AssertGetSucceeds(NewClient(FServer, FOtherCertificate.Fingerprint + ';' + FCertificate.Fingerprint));
+end;
+
+procedure TCertificatePinningTests.MismatchedPinRaises;
+var
+  client : IHttpClient;
+begin
+  FServer.Start;
+  client := NewClient(FServer, FOtherCertificate.Fingerprint);
+  AssertPinFailure(client, NewSecretRequest(client), FOtherCertificate.Fingerprint, FCertificate.Fingerprint);
+end;
+
+procedure TCertificatePinningTests.MismatchSendsNoRequestBytes;
+var
+  client : IHttpClient;
+begin
+  FServer.Start;
+  client := NewClient(FServer, FOtherCertificate.Fingerprint);
+  AssertPinFailure(client, NewSecretRequest(client), FOtherCertificate.Fingerprint, FCertificate.Fingerprint);
+  AssertNothingSent(FServer);
+end;
+
+procedure TCertificatePinningTests.MismatchOnPostSendsNoRequestBytes;
+var
+  client : IHttpClient;
+  request : IHttpRequest;
+begin
+  FServer.Start;
+  client := NewClient(FServer, FOtherCertificate.Fingerprint);
+  request := NewSecretRequest(client).WithBody('password=secret');
+  request.HttpMethod := THttpMethod.POST;
+  AssertPinFailure(client, request, FOtherCertificate.Fingerprint, FCertificate.Fingerprint);
+  AssertNothingSent(FServer);
+end;
+
+procedure TCertificatePinningTests.MismatchWinsOverAllowSelfSigned;
+var
+  client : IHttpClient;
+begin
+  FServer.Start;
+  client := NewClient(FServer, FOtherCertificate.Fingerprint);
+  client.AllowSelfSignedCertificates := true;
+  AssertPinFailure(client, NewSecretRequest(client), FOtherCertificate.Fingerprint, FCertificate.Fingerprint);
+  AssertNothingSent(FServer);
+end;
+
+//new client and server each time, the client is freed as soon as the request has failed. This is to catch races
+//between the winhttp callbacks and the end of the request.
+procedure TCertificatePinningTests.RepeatedMismatchIsReliable;
+var
+  client : IHttpClient;
+  server : TLoopbackServer;
+  i : integer;
+begin
+  for i := 1 to 30 do
+  begin
+    server := TLoopbackServer.Create(FCertificate);
+    try
+      server.Start;
+      client := NewClient(server, FOtherCertificate.Fingerprint);
+      AssertPinFailure(client, NewSecretRequest(client), FOtherCertificate.Fingerprint, FCertificate.Fingerprint);
+      client := nil;
+      AssertNothingSent(server);
+    finally
+      server.Free;
+    end;
+  end;
+end;
+
+procedure TCertificatePinningTests.ClientIsUsableAfterMismatch;
+var
+  client : IHttpClient;
+begin
+  FServer.Start;
+  client := NewClient(FServer, FOtherCertificate.Fingerprint);
+  AssertPinFailure(client, NewSecretRequest(client), FOtherCertificate.Fingerprint, FCertificate.Fingerprint);
+  client.CertificateFingerprints := client.LastServerCertificateFingerprint;
+  AssertGetSucceeds(client);
+end;
+
+procedure TCertificatePinningTests.LastFingerprintIsSetWhenPinned;
+var
+  client : IHttpClient;
+begin
+  FServer.Start;
+  client := NewClient(FServer, FCertificate.Fingerprint);
+  AssertGetSucceeds(client);
+  Assert.AreEqual(FCertificate.Fingerprint, client.LastServerCertificateFingerprint, 'match');
+
+  client.CertificateFingerprints := FOtherCertificate.Fingerprint;
+  AssertPinFailure(client, NewSecretRequest(client), FOtherCertificate.Fingerprint, FCertificate.Fingerprint);
+  Assert.AreEqual(FCertificate.Fingerprint, client.LastServerCertificateFingerprint, 'mismatch');
+end;
+
+procedure TCertificatePinningTests.LastFingerprintIsSetWithoutPinning;
+var
+  client : IHttpClient;
+begin
+  FServer.Start;
+  client := NewClient(FServer, '');
+  client.AllowSelfSignedCertificates := true;
+  AssertGetSucceeds(client);
+  Assert.AreEqual(FCertificate.Fingerprint, client.LastServerCertificateFingerprint);
+end;
+
+procedure TCertificatePinningTests.LastFingerprintIsSetWhenValidationFails;
+var
+  client : IHttpClient;
+begin
+  FServer.Start;
+  client := NewClient(FServer, '');
+  AssertFails(client, NewSecretRequest(client), ERROR_WINHTTP_SECURE_FAILURE);
+  Assert.AreEqual(FCertificate.Fingerprint, client.LastServerCertificateFingerprint);
+  AssertNothingSent(FServer);
+end;
+
+procedure TCertificatePinningTests.LastFingerprintIsClearedByNextRequest;
+var
+  client : IHttpClient;
+begin
+  FServer.Start;
+  client := NewClient(FServer, FCertificate.Fingerprint);
+  AssertGetSucceeds(client);
+  Assert.AreEqual(FCertificate.Fingerprint, client.LastServerCertificateFingerprint);
+  //nothing is listening on the port now, so there is no certificate
+  FServer.Stop;
+  AssertFails(client, NewSecretRequest(client), ERROR_WINHTTP_CANNOT_CONNECT);
+  Assert.AreEqual('', client.LastServerCertificateFingerprint);
+end;
+
+procedure TCertificatePinningTests.KeepAliveRequestIsChecked;
+var
+  client : IHttpClient;
+begin
+  FServer.Start;
+  client := NewClient(FServer, FCertificate.Fingerprint);
+  AssertGetSucceeds(client);
+  AssertGetSucceeds(client);
+  Assert.AreEqual(FCertificate.Fingerprint, client.LastServerCertificateFingerprint);
+  Assert.AreEqual<integer>(2, FServer.RequestCount, 'requests');
+  Assert.AreEqual<integer>(1, FServer.ConnectionCount, 'the connection was not reused');
+end;
+
+procedure TCertificatePinningTests.KeepAliveConnectionIsRejectedWhenPinChanges;
+var
+  client : IHttpClient;
+begin
+  FServer.Start;
+  client := NewClient(FServer, FCertificate.Fingerprint);
+  AssertGetSucceeds(client);
+  client.CertificateFingerprints := FOtherCertificate.Fingerprint;
+  AssertPinFailure(client, NewSecretRequest(client), FOtherCertificate.Fingerprint, FCertificate.Fingerprint);
+  Assert.IsTrue(FServer.WaitForFinishedConnections(1), 'the client did not close the connection');
+  Assert.AreEqual<integer>(1, FServer.RequestCount, 'requests');
+  Assert.AreEqual<integer>(1, FServer.ConnectionCount, 'the connection was not reused');
+end;
+
+//a match on one connection must not carry over to the next one. The server says that it will close the connection,
+//otherwise winhttp might try to reuse it before it notices that it is closed.
+procedure TCertificatePinningTests.ReconnectWithOtherCertificateIsRejected;
+var
+  client : IHttpClient;
+begin
+  FServer.FirstResponse := 'HTTP/1.1 200 OK'#13#10'Connection: close'#13#10'Content-Length: 2'#13#10#13#10'ok';
+  FServer.DropAfterResponse := true;
+  FServer.NextCertificate := FOtherCertificate;
+  FServer.Start;
+  client := NewClient(FServer, FCertificate.Fingerprint);
+  AssertGetSucceeds(client);
+  AssertPinFailure(client, NewSecretRequest(client), FCertificate.Fingerprint, FOtherCertificate.Fingerprint);
+  Assert.IsTrue(FServer.WaitForFinishedConnections(2), 'the client did not close the connection');
+  Assert.AreEqual<integer>(1, FServer.RequestCount, 'requests');
+end;
+
+procedure TCertificatePinningTests.RedirectToOtherCertificateIsRejected;
+var
+  client : IHttpClient;
+begin
+  FOtherServer.Start;
+  FServer.RedirectTo := FOtherServer.BaseUri + '/stolen';
+  FServer.Start;
+  client := NewClient(FServer, FCertificate.Fingerprint);
+  AssertPinFailure(client, NewSecretRequest(client), FCertificate.Fingerprint, FOtherCertificate.Fingerprint);
+  Assert.AreEqual<integer>(1, FServer.RequestCount, 'requests to the pinned server');
+  AssertNothingSent(FOtherServer);
+end;
+
+procedure TCertificatePinningTests.RedirectToOtherPinnedCertificateSucceeds;
+var
+  client : IHttpClient;
+begin
+  FOtherServer.Start;
+  FServer.RedirectTo := FOtherServer.BaseUri + '/moved';
+  FServer.Start;
+  client := NewClient(FServer, FCertificate.Fingerprint + ';' + FOtherCertificate.Fingerprint);
+  AssertGetSucceeds(client);
+  Assert.AreEqual<integer>(1, FOtherServer.RequestCount);
+  Assert.AreEqual(FOtherCertificate.Fingerprint, client.LastServerCertificateFingerprint);
+end;
+
+//there is no certificate to check on a http connection, so it can't satisfy the pin.
+procedure TCertificatePinningTests.RedirectToHttpIsRejected;
+var
+  client : IHttpClient;
+  request : IHttpRequest;
+  httpServer : TLoopbackServer;
+begin
+  httpServer := TLoopbackServer.Create(nil);
+  try
+    httpServer.Start;
+    FServer.RedirectTo := httpServer.BaseUri + '/stolen';
+    FServer.Start;
+    client := NewClient(FServer, FCertificate.Fingerprint);
+    request := NewSecretRequest(client);
+    request.AllowHttpDowngrade := true;
+    AssertPinFailure(client, request, FCertificate.Fingerprint, '');
+    Assert.IsTrue(httpServer.WaitForFinishedConnections(1), 'the client did not close the connection');
+    Assert.AreEqual('', httpServer.PlainReceived);
+  finally
+    httpServer.Free;
+  end;
+end;
+
+procedure TCertificatePinningTests.HttpIsRejected;
+var
+  client : IHttpClient;
+  httpServer : TLoopbackServer;
+begin
+  httpServer := TLoopbackServer.Create(nil);
+  try
+    httpServer.Start;
+    client := NewClient(httpServer, FCertificate.Fingerprint);
+    AssertPinFailure(client, NewSecretRequest(client), FCertificate.Fingerprint, '');
+    Assert.AreEqual('', httpServer.PlainReceived);
+
+    //and http still works when there is no pin
+    client.CertificateFingerprints := '';
+    AssertGetSucceeds(client);
+    Assert.AreEqual('', client.LastServerCertificateFingerprint);
+  finally
+    httpServer.Free;
+  end;
+end;
+
+procedure TCertificatePinningTests.MatchingPinThroughProxySucceeds;
+var
+  client : IHttpClient;
+begin
+  FServer.ActAsProxy := true;
+  FServer.Start;
+  client := NewClient(FServer, FCertificate.Fingerprint);
+  client.BaseUri := 'https://pinned.test';
+  client.ProxyUrl := '127.0.0.1:' + IntToStr(FServer.Port);
+  AssertGetSucceeds(client);
+  Assert.IsTrue(ContainsStr(FServer.ConnectReceived, 'CONNECT pinned.test:443'), FServer.ConnectReceived);
+  Assert.IsFalse(ContainsStr(FServer.ConnectReceived, cSecret), FServer.ConnectReceived);
+end;
+
+procedure TCertificatePinningTests.MatchingPinThroughAuthenticatingProxySucceeds;
+var
+  client : IHttpClient;
+begin
+  FServer.ActAsProxy := true;
+  FServer.ProxyNeedsAuth := true;
+  FServer.Start;
+  client := NewClient(FServer, FCertificate.Fingerprint);
+  client.BaseUri := 'https://pinned.test';
+  client.ProxyUrl := '127.0.0.1:' + IntToStr(FServer.Port);
+  client.ProxyUserName := 'proxyuser';
+  client.ProxyPassword := 'proxypassword';
+  AssertGetSucceeds(client);
+  Assert.IsFalse(ContainsStr(FServer.ConnectReceived, cSecret), FServer.ConnectReceived);
+end;
+
+procedure TCertificatePinningTests.MismatchThroughProxySendsNoRequestBytes;
+var
+  client : IHttpClient;
+begin
+  FServer.ActAsProxy := true;
+  FServer.Start;
+  client := NewClient(FServer, FOtherCertificate.Fingerprint);
+  client.BaseUri := 'https://pinned.test';
+  client.ProxyUrl := '127.0.0.1:' + IntToStr(FServer.Port);
+  AssertPinFailure(client, NewSecretRequest(client), FOtherCertificate.Fingerprint, FCertificate.Fingerprint);
+  Assert.IsTrue(FServer.WaitForFinishedConnections(1), 'the client did not close the connection');
+  Assert.AreEqual<integer>(1, FServer.HandshakeCount, 'handshakes');
+  Assert.AreEqual('', FServer.PlainReceived);
+  Assert.IsFalse(ContainsStr(FServer.ConnectReceived, cSecret), FServer.ConnectReceived);
+end;
+
+procedure TCertificatePinningTests.CancellationWorksWithPinning;
+var
+  client : IHttpClient;
+  source : ICancellationTokenSource;
+  cancelThread : TCancelThread;
+begin
+  FServer.NeverRespond := true;
+  FServer.Start;
+  client := NewClient(FServer, FCertificate.Fingerprint);
+  source := TCancellationTokenSourceFactory.Create;
+  cancelThread := TCancelThread.Create(true);
+  try
+    cancelThread.FServer := FServer;
+    cancelThread.FSource := source;
+    cancelThread.Start;
+    AssertFails(client, NewSecretRequest(client), ERROR_WINHTTP_OPERATION_CANCELLED, source.Token);
+  finally
+    cancelThread.WaitFor;
+    cancelThread.Free;
+  end;
+  Assert.AreEqual<integer>(1, FServer.RequestCount, 'requests');
+end;
+
+procedure TCertificatePinningTests.TimeoutWorksWithPinning;
+var
+  client : IHttpClient;
+begin
+  FServer.NeverRespond := true;
+  FServer.Start;
+  client := NewClient(FServer, FCertificate.Fingerprint);
+  client.ResponseTimeout := 500;
+  AssertFails(client, NewSecretRequest(client), ERROR_WINHTTP_TIMEOUT);
+end;
+
+//Send closes the request because of the cancellation while the callback is closing it because of the mismatch. Either
+//can win, but the request must not be sent.
+procedure TCertificatePinningTests.CancellationDuringMismatchSendsNoRequestBytes;
+var
+  client : IHttpClient;
+  server : TLoopbackServer;
+  source : ICancellationTokenSource;
+  cancelThread : TCancelThread;
+  raised : boolean;
+  i : integer;
+begin
+  for i := 1 to 30 do
+  begin
+    server := TLoopbackServer.Create(FCertificate);
+    try
+      server.Start;
+      client := NewClient(server, FOtherCertificate.Fingerprint);
+      source := TCancellationTokenSourceFactory.Create;
+      cancelThread := TCancelThread.Create(true);
+      try
+        cancelThread.FServer := server;
+        cancelThread.FSource := source;
+        cancelThread.FCancelOnHandshake := true;
+        cancelThread.Start;
+        raised := false;
+        try
+          client.Send(NewSecretRequest(client), source.Token);
+        except
+          on E : EHttpCertificatePinException do
+            raised := true;
+          on E : EHttpClientException do
+            raised := E.ErrorCode = ERROR_WINHTTP_OPERATION_CANCELLED;
+        end;
+        client := nil;
+      finally
+        cancelThread.WaitFor;
+        cancelThread.Free;
+      end;
+      Assert.IsTrue(raised, 'the request should have failed or been cancelled');
+      AssertNothingSent(server);
+    finally
+      server.Free;
+    end;
+  end;
+end;
+
+
 initialization
   TDUnitX.RegisterTestFixture(TNetworkTests);
   TDUnitX.RegisterTestFixture(TUrlEncodeTests);
@@ -1837,5 +2554,6 @@ initialization
   TDUnitX.RegisterTestFixture(TResponseTests);
   TDUnitX.RegisterTestFixture(TContentDispositionTests);
   TDUnitX.RegisterTestFixture(TClientTests);
+  TDUnitX.RegisterTestFixture(TCertificatePinningTests);
   CoInitializeEx(nil, COINIT_APARTMENTTHREADED); //needed for winhttp.
 end.

@@ -14,6 +14,7 @@ uses
   {$ENDIF }
   DUnitX.TestFramework,
   VSoftHttpClientTests in 'VSoftHttpClientTests.pas',
+  VSoft.HttpClient.Tests.TlsServer in 'VSoft.HttpClient.Tests.TlsServer.pas',
   VSoft.HttpClient.Headers in '..\Source\VSoft.HttpClient.Headers.pas',
   VSoft.HttpClient.MultipartFormData in '..\Source\VSoft.HttpClient.MultipartFormData.pas',
   VSoft.HttpClient in '..\Source\VSoft.HttpClient.pas',
