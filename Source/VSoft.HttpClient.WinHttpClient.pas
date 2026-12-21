@@ -54,7 +54,9 @@ type
     //set by the callback when the server was rejected because of FCertificateFingerprints
     FPinCheckFailed : boolean;
     FRejectedFingerprint : string;
-    FLastStatusCode : DWORD;
+    //set once we have sent the request again with credentials, so that we only try once for each request.
+    FServerAuthAttempted : boolean;
+    FProxyAuthAttempted : boolean;
     FProxyAuthScheme : DWORD;
 
     FData : Pointer;
@@ -561,8 +563,8 @@ var
   dwAuthTarget        : DWORD;
   dwAuthenticationScheme : DWORD;
 begin
-  //fail if we get the same response code again
-  if FLastStatusCode = HTTP_STATUS_DENIED then
+  //fail if the credentials were rejected
+  if FServerAuthAttempted then
     exit(ERROR_WINHTTP_LOGIN_FAILURE);
 
   if not WinHttpQueryAuthSchemes(hRequest, dwSupportedSchemes, dwFirstScheme, dwAuthTarget) then
@@ -584,11 +586,10 @@ begin
       exit;
   end;
 
-  FLastStatusCode := HTTP_STATUS_DENIED;
+  FServerAuthAttempted := true;
 
-  //need to send the request again
-  //not sure if we need to configure the headers again?
-  ConfigureWinHttpRequest(hRequest, FCurrentRequest);
+  //Need to send the request again. The handle still has the headers and options from the first time, configuring it
+  //again would duplicate the headers and replace the proxy credentials that we just set.
   if not WinHttpSendRequest(hRequest,WINHTTP_NO_ADDITIONAL_HEADERS,0, FData, FDataLength, FDataLength, NativeUInt(Pointer(Self))) then
     result := GetLastError
   else
@@ -602,8 +603,8 @@ var
   dwFirstScheme       : DWORD;
   dwAuthTarget        : DWORD;
 begin
-  //fail if we get the same response code again
-  if FLastStatusCode = HTTP_STATUS_PROXY_AUTH_REQ then
+  //fail if the credentials were rejected
+  if FProxyAuthAttempted then
     exit(ERROR_WINHTTP_LOGIN_FAILURE);
 
   if not WinHttpQueryAuthSchemes(hRequest, dwSupportedSchemes, dwFirstScheme, dwAuthTarget) then
@@ -617,11 +618,10 @@ begin
   if result <> ERROR_SUCCESS then
     exit;
 
-  FLastStatusCode := HTTP_STATUS_PROXY_AUTH_REQ;
+  FProxyAuthAttempted := true;
 
-  //need to send the request again
-  //not sure if we need to configure the headers again?
-  ConfigureWinHttpRequest(hRequest, FCurrentRequest);
+  //Need to send the request again. The handle still has the headers and options from the first time, configuring it
+  //again would duplicate the headers and replace the proxy credentials that we just set.
   if not WinHttpSendRequest(hRequest,WINHTTP_NO_ADDITIONAL_HEADERS,0, FData, FDataLength, FDataLength, NativeUInt(Pointer(Self))) then
     result := GetLastError
   else
@@ -650,7 +650,6 @@ begin
   result := QueryStatusCode(hRequest, statusCode);
   if result <> ERROR_SUCCESS then
     exit;
-  FLastStatusCode := statusCode;
   FResponse.SetStatusCode(statusCode);
   if statusCode = HTTP_STATUS_PROXY_AUTH_REQ then
   begin
@@ -1002,7 +1001,8 @@ begin
     FRequestClosedEvent.ResetEvent;
     FClientError := 0;
     FSecureFailureFlags := 0;
-    FLastStatusCode := 0;
+    FServerAuthAttempted := false;
+    FProxyAuthAttempted := false;
     FProxyAuthScheme := 0;
     FLastReceiveBlockSize := 0;
     FBytesWritten := 0;

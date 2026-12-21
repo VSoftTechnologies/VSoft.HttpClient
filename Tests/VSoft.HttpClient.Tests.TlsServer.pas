@@ -85,8 +85,10 @@ type
 
     FActAsProxy : boolean;
     FProxyNeedsAuth : boolean;
+    FProxyRejectFirst : boolean;
+    FConnectRequestCount : integer;
     FRedirectTo : string;
-    FFirstResponse : AnsiString;
+    FResponses : TList<AnsiString>;
     FNeverRespond : boolean;
     FDropAfterResponse : boolean;
     function GetConnectionCount : integer;
@@ -121,15 +123,18 @@ type
 
     //configuration - set before calling Start.
 
+    //adds a complete response to send instead of the default. Each one is used once, in the order they were added.
+    procedure QueueResponse(const value : AnsiString);
+
     //when set, the second and later connections get this certificate.
     property NextCertificate : TTestCertificate read FNextCertificate write FNextCertificate;
     //answer CONNECT, then do the TLS handshake on the same connection as though we were the target.
     property ActAsProxy : boolean read FActAsProxy write FActAsProxy;
     //respond to a CONNECT that has no Proxy-Authorization header with a 407
     property ProxyNeedsAuth : boolean read FProxyNeedsAuth write FProxyNeedsAuth;
+    //respond to the first CONNECT with a 407, even if it has credentials.
+    property ProxyRejectFirst : boolean read FProxyRejectFirst write FProxyRejectFirst;
     property RedirectTo : string read FRedirectTo write FRedirectTo;
-    //a complete response to send to the first request, instead of the default.
-    property FirstResponse : AnsiString read FFirstResponse write FFirstResponse;
     property NeverRespond : boolean read FNeverRespond write FNeverRespond;
     //close the connection after each response
     property DropAfterResponse : boolean read FDropAfterResponse write FDropAfterResponse;
@@ -679,6 +684,7 @@ var
   request : AnsiString;
   response : AnsiString;
   requestIndex : integer;
+  connectIndex : integer;
   connected : boolean;
 begin
   if FServer.FActAsProxy then
@@ -697,10 +703,14 @@ begin
       FServer.FLock.Enter;
       try
         FServer.FConnectReceived := FServer.FConnectReceived + buffered;
+        connectIndex := FServer.FConnectRequestCount;
+        Inc(FServer.FConnectRequestCount);
       finally
         FServer.FLock.Leave;
       end;
       connected := (not FServer.FProxyNeedsAuth) or (Pos('proxy-authorization:', LowerCase(string(buffered))) > 0);
+      if FServer.FProxyRejectFirst and (connectIndex = 0) then
+        connected := false;
       if connected then
         response := 'HTTP/1.1 200 Connection established'#13#10#13#10
       else
@@ -731,8 +741,8 @@ begin
       exit;
     end;
 
-    if (requestIndex = 0) and (FServer.FFirstResponse <> '') then
-      response := FServer.FFirstResponse
+    if requestIndex < FServer.FResponses.Count then
+      response := FServer.FResponses[requestIndex]
     else if FServer.FRedirectTo <> '' then
       response := 'HTTP/1.1 302 Found'#13#10'Location: ' + AnsiString(FServer.FRedirectTo) + #13#10'Content-Length: 0'#13#10#13#10
     else
@@ -776,16 +786,23 @@ begin
   FLock := TCriticalSection.Create;
   FStopping := TEvent.Create(nil, true, false, '');
   FConnections := TObjectList<TConnectionThread>.Create(true);
+  FResponses := TList<AnsiString>.Create;
 end;
 
 destructor TLoopbackServer.Destroy;
 begin
   Stop;
   FConnections.Free;
+  FResponses.Free;
   FStopping.Free;
   FLock.Free;
   WSACleanup;
   inherited;
+end;
+
+procedure TLoopbackServer.QueueResponse(const value: AnsiString);
+begin
+  FResponses.Add(value);
 end;
 
 procedure TLoopbackServer.Start;

@@ -384,6 +384,9 @@ type
     procedure HttpIsRejected;
 
     [Test]
+    procedure AuthenticationRetryIsChecked;
+
+    [Test]
     procedure MatchingPinThroughProxySucceeds;
     [Test]
     procedure MatchingPinThroughAuthenticatingProxySucceeds;
@@ -396,6 +399,46 @@ type
     procedure TimeoutWorksWithPinning;
     [Test]
     procedure CancellationDuringMismatchSendsNoRequestBytes;
+  end;
+
+  //tests for sending a request again with credentials after a 401 or 407 response. These use a loopback server.
+  [TestFixture]
+  TAuthenticationTests = class
+  private
+    FServer : TLoopbackServer;
+    function NewClient : IHttpClient;
+    function NewProxyClient(const uri : string) : IHttpClient;
+    procedure AssertLoginFailure(const client : IHttpClient);
+  public
+    [Setup]
+    procedure Setup;
+    [TearDown]
+    procedure TearDown;
+
+    [Test]
+    procedure BasicCredentialsAreSentAfter401;
+    [Test]
+    procedure RetryDoesNotDuplicateHeaders;
+    [Test]
+    procedure RetrySendsTheBodyAgain;
+    [Test]
+    procedure RejectedCredentialsFailAfterOneRetry;
+    [Test]
+    procedure MissingUserNameFailsWithoutRetry;
+    [Test]
+    procedure Status401IsReturnedWithoutAuthType;
+    [Test]
+    procedure ClientCanAuthenticateAgain;
+    [Test]
+    procedure ProxyCredentialsAreSentAgainAfter407;
+    [Test]
+    procedure RejectedProxyCredentialsFailAfterOneRetry;
+    [Test]
+    procedure ProxyAndServerCanBothAuthenticate;
+    [Test]
+    procedure AlternatingRejectionsDoNotLoop;
+    [Test]
+    procedure ConnectIsRetriedAfter407;
   end;
 
 implementation
@@ -2336,7 +2379,7 @@ procedure TCertificatePinningTests.ReconnectWithOtherCertificateIsRejected;
 var
   client : IHttpClient;
 begin
-  FServer.FirstResponse := 'HTTP/1.1 200 OK'#13#10'Connection: close'#13#10'Content-Length: 2'#13#10#13#10'ok';
+  FServer.QueueResponse('HTTP/1.1 200 OK'#13#10'Connection: close'#13#10'Content-Length: 2'#13#10#13#10'ok');
   FServer.DropAfterResponse := true;
   FServer.NextCertificate := FOtherCertificate;
   FServer.Start;
@@ -2415,6 +2458,27 @@ begin
   finally
     httpServer.Free;
   end;
+end;
+
+//the retry with the credentials is sent from inside a winhttp callback, here it needs a new connection.
+procedure TCertificatePinningTests.AuthenticationRetryIsChecked;
+var
+  client : IHttpClient;
+begin
+  FServer.QueueResponse('HTTP/1.1 401 Unauthorized'#13#10'WWW-Authenticate: Basic realm="test"'#13#10 +
+                        'Connection: close'#13#10'Content-Length: 0'#13#10#13#10);
+  FServer.DropAfterResponse := true;
+  FServer.NextCertificate := FOtherCertificate;
+  FServer.Start;
+  client := NewClient(FServer, FCertificate.Fingerprint);
+  client.AuthType := THttpAuthType.Basic;
+  client.UserName := 'user';
+  client.Password := 'password';
+  AssertPinFailure(client, client.CreateRequest('/'), FCertificate.Fingerprint, FOtherCertificate.Fingerprint);
+  Assert.IsTrue(FServer.WaitForFinishedConnections(2), 'the client did not close the connection');
+  Assert.AreEqual<integer>(2, FServer.HandshakeCount, 'handshakes');
+  Assert.AreEqual<integer>(1, FServer.RequestCount, 'requests');
+  Assert.IsFalse(ContainsStr(FServer.PlainReceived, 'Basic '), FServer.PlainReceived);
 end;
 
 procedure TCertificatePinningTests.MatchingPinThroughProxySucceeds;
@@ -2544,6 +2608,268 @@ begin
 end;
 
 
+//------------------------------------------------------------------------------
+// TAuthenticationTests
+//------------------------------------------------------------------------------
+
+const
+  //has a body, to check that it does not end up in the final response.
+  c401Response = 'HTTP/1.1 401 Unauthorized'#13#10'WWW-Authenticate: Basic realm="test"'#13#10'Content-Length: 6'#13#10#13#10'denied';
+  c407Response = 'HTTP/1.1 407 Proxy Authentication Required'#13#10'Proxy-Authenticate: Basic realm="test"'#13#10'Content-Length: 6'#13#10#13#10'denied';
+  cServerCredentials = 'Authorization: Basic dXNlcjpwYXNzd29yZA=='; //user:password
+  cProxyCredentials = 'Proxy-Authorization: Basic cHJveHk6c2VjcmV0'; //proxy:secret
+
+function CountStr(const subString, value : string) : integer;
+var
+  position : integer;
+begin
+  result := 0;
+  position := Pos(subString, value);
+  while position > 0 do
+  begin
+    Inc(result);
+    position := PosEx(subString, value, position + Length(subString));
+  end;
+end;
+
+procedure TAuthenticationTests.Setup;
+begin
+  FServer := TLoopbackServer.Create(nil);
+end;
+
+procedure TAuthenticationTests.TearDown;
+begin
+  FreeAndNil(FServer);
+end;
+
+function TAuthenticationTests.NewClient: IHttpClient;
+begin
+  result := THttpClientFactory.CreateClient(FServer.BaseUri);
+  result.ResponseTimeout := 10000;
+  result.AuthType := THttpAuthType.Basic;
+  result.UserName := 'user';
+  result.Password := 'password';
+end;
+
+//the server is the proxy, and answers as though it was the target too.
+function TAuthenticationTests.NewProxyClient(const uri : string): IHttpClient;
+begin
+  result := THttpClientFactory.CreateClient(uri);
+  result.ResponseTimeout := 10000;
+  result.ProxyUrl := '127.0.0.1:' + IntToStr(FServer.Port);
+  result.ProxyUserName := 'proxy';
+  result.ProxyPassword := 'secret';
+end;
+
+procedure TAuthenticationTests.AssertLoginFailure(const client: IHttpClient);
+var
+  raised : boolean;
+begin
+  raised := false;
+  try
+    client.Get(client.CreateRequest('/test'));
+  except
+    on E : EHttpClientException do
+    begin
+      raised := true;
+      Assert.AreEqual<NativeUInt>(ERROR_WINHTTP_LOGIN_FAILURE, E.ErrorCode, E.Message);
+    end;
+  end;
+  Assert.IsTrue(raised, 'EHttpClientException was not raised');
+end;
+
+procedure TAuthenticationTests.BasicCredentialsAreSentAfter401;
+var
+  client : IHttpClient;
+  response : IHttpResponse;
+begin
+  FServer.QueueResponse(c401Response);
+  FServer.Start;
+  client := NewClient;
+  response := client.Get(client.CreateRequest('/test'));
+  Assert.AreEqual<integer>(200, response.StatusCode);
+  Assert.AreEqual('ok', response.Response);
+  Assert.AreEqual<integer>(2, FServer.RequestCount);
+  Assert.AreEqual<integer>(1, CountStr(cServerCredentials, FServer.PlainReceived), FServer.PlainReceived);
+end;
+
+procedure TAuthenticationTests.RetryDoesNotDuplicateHeaders;
+var
+  client : IHttpClient;
+begin
+  FServer.QueueResponse(c401Response);
+  FServer.Start;
+  client := NewClient;
+  client.Get(client.CreateRequest('/test').WithHeader('X-Test', 'marker').WithAccept('application/json'));
+  Assert.AreEqual<integer>(2, FServer.RequestCount);
+  //once in each request
+  Assert.AreEqual<integer>(2, CountStr('marker', FServer.PlainReceived), FServer.PlainReceived);
+  Assert.AreEqual<integer>(2, CountStr('application/json', FServer.PlainReceived), FServer.PlainReceived);
+end;
+
+procedure TAuthenticationTests.RetrySendsTheBodyAgain;
+var
+  client : IHttpClient;
+  response : IHttpResponse;
+begin
+  FServer.QueueResponse(c401Response);
+  FServer.Start;
+  client := NewClient;
+  response := client.Post(client.CreateRequest('/test').WithBody('the-body'));
+  Assert.AreEqual<integer>(200, response.StatusCode);
+  Assert.AreEqual<integer>(2, FServer.RequestCount);
+  Assert.AreEqual<integer>(2, CountStr(#13#10#13#10'the-body', FServer.PlainReceived), FServer.PlainReceived);
+end;
+
+procedure TAuthenticationTests.RejectedCredentialsFailAfterOneRetry;
+var
+  i : integer;
+begin
+  for i := 1 to 10 do
+    FServer.QueueResponse(c401Response);
+  FServer.Start;
+  AssertLoginFailure(NewClient);
+  Assert.AreEqual<integer>(2, FServer.RequestCount);
+end;
+
+procedure TAuthenticationTests.MissingUserNameFailsWithoutRetry;
+var
+  client : IHttpClient;
+begin
+  FServer.QueueResponse(c401Response);
+  FServer.Start;
+  client := NewClient;
+  client.UserName := '';
+  AssertLoginFailure(client);
+  Assert.AreEqual<integer>(1, FServer.RequestCount);
+end;
+
+procedure TAuthenticationTests.Status401IsReturnedWithoutAuthType;
+var
+  client : IHttpClient;
+  response : IHttpResponse;
+begin
+  FServer.QueueResponse(c401Response);
+  FServer.Start;
+  client := NewClient;
+  client.AuthType := THttpAuthType.None;
+  response := client.Get(client.CreateRequest('/test'));
+  Assert.AreEqual<integer>(401, response.StatusCode);
+  Assert.AreEqual('denied', response.Response);
+  Assert.AreEqual<integer>(1, FServer.RequestCount);
+end;
+
+//the retry is once for each request, not once for each client.
+procedure TAuthenticationTests.ClientCanAuthenticateAgain;
+var
+  client : IHttpClient;
+  response : IHttpResponse;
+begin
+  FServer.QueueResponse(c401Response);
+  FServer.QueueResponse('HTTP/1.1 200 OK'#13#10'Content-Length: 2'#13#10#13#10'ok');
+  FServer.QueueResponse(c401Response);
+  FServer.Start;
+  client := NewClient;
+  client.Get(client.CreateRequest('/test'));
+  response := client.Get(client.CreateRequest('/test'));
+  Assert.AreEqual<integer>(200, response.StatusCode);
+  Assert.AreEqual<integer>(4, FServer.RequestCount);
+end;
+
+procedure TAuthenticationTests.ProxyCredentialsAreSentAgainAfter407;
+var
+  client : IHttpClient;
+  response : IHttpResponse;
+begin
+  FServer.QueueResponse(c407Response);
+  FServer.Start;
+  client := NewProxyClient('http://target.test');
+  response := client.Get(client.CreateRequest('/test').WithHeader('X-Test', 'marker'));
+  Assert.AreEqual<integer>(200, response.StatusCode);
+  Assert.AreEqual('ok', response.Response);
+  Assert.AreEqual<integer>(2, FServer.RequestCount);
+  Assert.IsTrue(ContainsStr(FServer.PlainReceived, cProxyCredentials), FServer.PlainReceived);
+  Assert.AreEqual<integer>(2, CountStr('marker', FServer.PlainReceived), FServer.PlainReceived);
+end;
+
+procedure TAuthenticationTests.RejectedProxyCredentialsFailAfterOneRetry;
+var
+  i : integer;
+begin
+  for i := 1 to 10 do
+    FServer.QueueResponse(c407Response);
+  FServer.Start;
+  AssertLoginFailure(NewProxyClient('http://target.test'));
+  Assert.AreEqual<integer>(2, FServer.RequestCount);
+end;
+
+procedure TAuthenticationTests.ProxyAndServerCanBothAuthenticate;
+var
+  client : IHttpClient;
+  response : IHttpResponse;
+begin
+  FServer.QueueResponse(c407Response);
+  FServer.QueueResponse(c401Response);
+  FServer.Start;
+  client := NewProxyClient('http://target.test');
+  client.AuthType := THttpAuthType.Basic;
+  client.UserName := 'user';
+  client.Password := 'password';
+  response := client.Get(client.CreateRequest('/test'));
+  Assert.AreEqual<integer>(200, response.StatusCode);
+  Assert.AreEqual<integer>(3, FServer.RequestCount);
+  Assert.IsTrue(ContainsStr(FServer.PlainReceived, cServerCredentials), FServer.PlainReceived);
+end;
+
+procedure TAuthenticationTests.AlternatingRejectionsDoNotLoop;
+var
+  client : IHttpClient;
+  i : integer;
+begin
+  for i := 1 to 10 do
+  begin
+    FServer.QueueResponse(c407Response);
+    FServer.QueueResponse(c401Response);
+  end;
+  FServer.Start;
+  client := NewProxyClient('http://target.test');
+  client.AuthType := THttpAuthType.Basic;
+  client.UserName := 'user';
+  client.Password := 'password';
+  AssertLoginFailure(client);
+  Assert.AreEqual<integer>(3, FServer.RequestCount);
+end;
+
+//https through a proxy that refuses the first CONNECT, so the 407 arrives before there is a TLS session.
+procedure TAuthenticationTests.ConnectIsRetriedAfter407;
+var
+  client : IHttpClient;
+  response : IHttpResponse;
+  certificate : TTestCertificate;
+  server : TLoopbackServer;
+begin
+  certificate := TTestCertificate.Create('target.test');
+  try
+    server := TLoopbackServer.Create(certificate);
+    try
+      server.ActAsProxy := true;
+      server.ProxyRejectFirst := true;
+      server.Start;
+      client := NewProxyClient('https://target.test');
+      client.ProxyUrl := '127.0.0.1:' + IntToStr(server.Port);
+      client.CertificateFingerprints := certificate.Fingerprint;
+      response := client.Get(client.CreateRequest('/test'));
+      Assert.AreEqual<integer>(200, response.StatusCode);
+      Assert.AreEqual<integer>(2, CountStr('CONNECT ', server.ConnectReceived), server.ConnectReceived);
+      Assert.AreEqual<integer>(1, server.RequestCount);
+    finally
+      server.Free;
+    end;
+  finally
+    certificate.Free;
+  end;
+end;
+
 initialization
   TDUnitX.RegisterTestFixture(TNetworkTests);
   TDUnitX.RegisterTestFixture(TUrlEncodeTests);
@@ -2555,5 +2881,6 @@ initialization
   TDUnitX.RegisterTestFixture(TContentDispositionTests);
   TDUnitX.RegisterTestFixture(TClientTests);
   TDUnitX.RegisterTestFixture(TCertificatePinningTests);
+  TDUnitX.RegisterTestFixture(TAuthenticationTests);
   CoInitializeEx(nil, COINIT_APARTMENTTHREADED); //needed for winhttp.
 end.
