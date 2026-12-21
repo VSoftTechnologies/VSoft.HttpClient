@@ -30,7 +30,14 @@ done
 # Process each .dspec file
 echo "$DSPEC_FILES" | while read -r TARGET_FILE; do
     echo -e "\n${YELLOW}Processing: ${TARGET_FILE}${NC}"
-    
+
+    # Leave the file alone if it has uncommitted edits, checking it out again would lose them.
+    # The commit hash does not count as an edit, the insert-hash filter removes it before comparing.
+    if ! git diff --quiet HEAD -- "$TARGET_FILE"; then
+        echo -e "${RED}Skipping ${TARGET_FILE} - it has uncommitted edits. The commit hash in it was not updated${NC}"
+        continue
+    fi
+
     # Check if the target file exists
     if [ -f "$TARGET_FILE" ]; then
         echo -e "${RED}Deleting ${TARGET_FILE}${NC}"
