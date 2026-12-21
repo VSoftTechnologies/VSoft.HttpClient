@@ -1403,8 +1403,8 @@ var
 begin
   response := THttpResponse.Create(0, '', '', '');
   response.SetStatusCode(200);
-  Assert.AreEqual<integer>(200, response.StatusCode);
-  Assert.AreEqual('', response.ErrorMessage);
+  Assert.AreEqual<integer>(200, (response as IHttpResponse).StatusCode);
+  Assert.AreEqual('', (response as IHttpResponse).ErrorMessage);
 end;
 
 procedure TResponseTests.FailureStatusSetsErrorMessage;
@@ -1413,8 +1413,8 @@ var
 begin
   response := THttpResponse.Create(0, '', '', '');
   response.SetStatusCode(404);
-  Assert.AreEqual<integer>(404, response.StatusCode);
-  Assert.AreEqual('Not Found', response.ErrorMessage);
+  Assert.AreEqual<integer>(404, (response as IHttpResponse).StatusCode);
+  Assert.AreEqual('Not Found', (response as IHttpResponse).ErrorMessage);
 end;
 
 procedure TResponseTests.IsSuccessBoundaries;
@@ -1423,9 +1423,9 @@ var
 begin
   response := THttpResponse.Create(0, '', '', '');
   response.SetStatusCode(299);
-  Assert.AreEqual('', response.ErrorMessage, '299 should be success');
+  Assert.AreEqual('', (response as IHttpResponse).ErrorMessage, '299 should be success');
   response.SetStatusCode(300);
-  Assert.AreNotEqual('', response.ErrorMessage, '300 should not be success');
+  Assert.AreNotEqual('', (response as IHttpResponse).ErrorMessage, '300 should not be success');
 end;
 
 procedure TResponseTests.HeadersAreParsed;
@@ -1435,8 +1435,8 @@ begin
   response := THttpResponse.Create(0, '', '', '');
   response.SetHeaders('Content-Type: application/json'#13#10 +
                       'X-Custom: abc'#13#10);
-  Assert.AreEqual('application/json', response.Headers.Values['Content-Type']);
-  Assert.AreEqual('abc', response.Headers.Values['X-Custom']);
+  Assert.AreEqual('application/json', (response as IHttpResponse).Headers.Values['Content-Type']);
+  Assert.AreEqual('abc', (response as IHttpResponse).Headers.Values['X-Custom']);
 end;
 
 procedure TResponseTests.ContentTypeReadFromHeaders;
@@ -1445,7 +1445,7 @@ var
 begin
   response := THttpResponse.Create(0, '', '', '');
   response.SetHeaders('Content-Type: text/plain'#13#10);
-  Assert.AreEqual('text/plain', response.ContentType);
+  Assert.AreEqual('text/plain', (response as IHttpResponse).ContentType);
 end;
 
 procedure TResponseTests.StatusLineIsIgnored;
@@ -1456,8 +1456,8 @@ begin
   response := THttpResponse.Create(0, '', '', '');
   response.SetHeaders('GET /index.html'#13#10 +
                       'Content-Type: text/html'#13#10);
-  Assert.AreEqual('text/html', response.ContentType);
-  Assert.AreEqual<integer>(-1, response.Headers.IndexOfName('GET /index.html'));
+  Assert.AreEqual('text/html', (response as IHttpResponse).ContentType);
+  Assert.AreEqual<integer>(-1, (response as IHttpResponse).Headers.IndexOfName('GET /index.html'));
 end;
 
 procedure TResponseTests.WrittenContentReadAsString;
@@ -1469,7 +1469,7 @@ begin
   bytes := BytesOf('hello world');
   response.WriteBuffer(bytes, Length(bytes));
   response.FinalizeContent;
-  Assert.AreEqual('hello world', response.Response);
+  Assert.AreEqual('hello world', (response as IHttpResponse).Response);
 end;
 
 procedure TResponseTests.ContentLengthMatchesWrittenBytes;
@@ -1481,7 +1481,7 @@ begin
   bytes := BytesOf('12345');
   response.WriteBuffer(bytes, Length(bytes));
   response.FinalizeContent;
-  Assert.AreEqual<Int64>(5, response.ContentLength);
+  Assert.AreEqual<Int64>(5, (response as IHttpResponse).ContentLength);
 end;
 
 procedure TResponseTests.MaxResponseSizeIsEnforced;
@@ -1509,7 +1509,7 @@ begin
   bytes := BytesOf('this can be any length at all');
   response.WriteBuffer(bytes, Length(bytes));
   response.FinalizeContent;
-  Assert.AreEqual('this can be any length at all', response.Response);
+  Assert.AreEqual('this can be any length at all', (response as IHttpResponse).Response);
 end;
 
 procedure TResponseTests.ContentDispositionParsedFromHeaders;
@@ -1518,8 +1518,8 @@ var
 begin
   response := THttpResponse.Create(0, '', '', '');
   response.SetHeaders('Content-Disposition: attachment; filename=test.dpkg'#13#10);
-  Assert.IsNotNull(response.ContentDisposition);
-  Assert.AreEqual('test.dpkg', response.ContentDisposition.FileName);
+  Assert.IsNotNull((response as IHttpResponse).ContentDisposition);
+  Assert.AreEqual('test.dpkg', (response as IHttpResponse).ContentDisposition.FileName);
 end;
 
 procedure TResponseTests.FileResponseIsNotStringResponse;
@@ -1528,7 +1528,7 @@ var
 begin
   response := THttpResponse.Create(0, '', '', '');
   response.SetHeaders('Content-Disposition: attachment; filename=test.dpkg'#13#10);
-  Assert.IsFalse(response.IsStringResponse);
+  Assert.IsFalse((response as IHttpResponse).IsStringResponse);
 end;
 
 procedure TResponseTests.SaveToWritesFile;
@@ -1547,7 +1547,7 @@ begin
   folder := TPath.Combine(TPath.GetTempPath, 'vsoft_httpclient_test');
   savedFile := TPath.Combine(folder, 'out.bin');
   try
-    response.SaveTo(folder, 'out.bin');
+    (response as IHttpResponse).SaveTo(folder, 'out.bin');
     Assert.IsTrue(TFile.Exists(savedFile), savedFile);
     //read the raw bytes back - TFile.ReadAllText with an explicit encoding strips a
     //preamble-length prefix even when the file has no BOM, so compare bytes directly.
@@ -1568,7 +1568,7 @@ var
 begin
   //the constructor accepts a raw header block and parses it into the headers list.
   response := THttpResponse.Create(200, '', 'Content-Type: application/json'#13#10, '');
-  Assert.AreEqual('application/json', response.ContentType);
+  Assert.AreEqual('application/json', (response as IHttpResponse).ContentType);
 end;
 
 procedure TResponseTests.ConstructorUsesProvidedErrorMessage;
@@ -1576,7 +1576,7 @@ var
   response : IHttpResponse;
 begin
   response := THttpResponse.Create(500, 'custom error', '', '');
-  Assert.AreEqual('custom error', response.ErrorMessage);
+  Assert.AreEqual('custom error', (response as IHttpResponse).ErrorMessage);
 end;
 
 procedure TResponseTests.ServerErrorStatusMessage;
@@ -1585,7 +1585,7 @@ var
 begin
   response := THttpResponse.Create(0, '', '', '');
   response.SetStatusCode(500);
-  Assert.AreEqual('Internal Server Error', response.ErrorMessage);
+  Assert.AreEqual('Internal Server Error', (response as IHttpResponse).ErrorMessage);
 end;
 
 procedure TResponseTests.TeapotStatusMessage;
@@ -1594,7 +1594,7 @@ var
 begin
   response := THttpResponse.Create(0, '', '', '');
   response.SetStatusCode(418);
-  Assert.AreEqual('I''m a teapot', response.ErrorMessage);
+  Assert.AreEqual('I''m a teapot', (response as IHttpResponse).ErrorMessage);
 end;
 
 procedure TResponseTests.EmptyResponseIsEmptyString;
@@ -1603,7 +1603,7 @@ var
 begin
   response := THttpResponse.Create(0, '', '', '');
   response.FinalizeContent;
-  Assert.AreEqual('', response.Response);
+  Assert.AreEqual('', (response as IHttpResponse).Response);
 end;
 
 procedure TResponseTests.SetContentReplacesStream;
@@ -1620,7 +1620,7 @@ begin
   finally
     source.Free;
   end;
-  Assert.AreEqual('abc', response.Response);
+  Assert.AreEqual('abc', (response as IHttpResponse).Response);
 end;
 
 procedure TResponseTests.MultipleWritesAccumulate;
@@ -1635,8 +1635,8 @@ begin
   response.WriteBuffer(first, Length(first));
   response.WriteBuffer(second, Length(second));
   response.FinalizeContent;
-  Assert.AreEqual('foobar', response.Response);
-  Assert.AreEqual<Int64>(6, response.ContentLength);
+  Assert.AreEqual('foobar', (response as IHttpResponse).Response);
+  Assert.AreEqual<Int64>(6, (response as IHttpResponse).ContentLength);
 end;
 
 procedure TResponseTests.FileNameFromContentDisposition;
@@ -1645,7 +1645,7 @@ var
 begin
   response := THttpResponse.Create(0, '', '', '');
   response.SetHeaders('Content-Disposition: attachment; filename=download.zip'#13#10);
-  Assert.AreEqual('download.zip', response.GetFileName);
+  Assert.AreEqual('download.zip', (response as IHttpResponse).GetFileName);
 end;
 
 procedure TResponseTests.DefaultIsStringResponse;
@@ -1654,7 +1654,7 @@ var
 begin
   //with no content-disposition, a response is assumed to be a string response.
   response := THttpResponse.Create(0, '', '', '');
-  Assert.IsTrue(response.IsStringResponse);
+  Assert.IsTrue((response as IHttpResponse).IsStringResponse);
 end;
 
 
