@@ -693,6 +693,8 @@ begin
   end;
 
 
+  //with no buffer this fails with ERROR_INSUFFICIENT_BUFFER and gives the size in bytes, including the null.
+  bufferSize := 0;
   if not WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, nil, bufferSize, WINHTTP_NO_HEADER_INDEX) then
   begin
     lastError := GetLastError;
@@ -700,10 +702,17 @@ begin
       Exit(lastError);
   end;
 
-  SetLength(headers, bufferSize div SizeOf(Char) - 1);
-
-  if not WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, PChar(headers), bufferSize, WINHTTP_NO_HEADER_INDEX) then
-    Exit(GetLastError);
+  headers := '';
+  //only read the headers if there is more than the null. The raw headers always have the status line, so this is only
+  //a guard against a negative length and against WinHttpQueryHeaders writing into an empty string.
+  if bufferSize > SizeOf(Char) then
+  begin
+    SetLength(headers, bufferSize div SizeOf(Char) - 1);
+    if not WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, PChar(headers), bufferSize, WINHTTP_NO_HEADER_INDEX) then
+      Exit(GetLastError);
+    //on success bufferSize is the length in bytes, without the null.
+    SetLength(headers, bufferSize div SizeOf(Char));
+  end;
 
   FResponse.SetHeaders(headers);
 
