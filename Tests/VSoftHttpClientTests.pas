@@ -226,6 +226,10 @@ type
     [Test]
     procedure StatusLineIsIgnored;
     [Test]
+    procedure ResponseStatusLineWithColonIsNotAHeader;
+    [Test]
+    procedure ReasonPhraseIsEmptyByDefault;
+    [Test]
     procedure WrittenContentReadAsString;
     [Test]
     procedure ContentLengthMatchesWrittenBytes;
@@ -439,6 +443,42 @@ type
     procedure AlternatingRejectionsDoNotLoop;
     [Test]
     procedure ConnectIsRetriedAfter407;
+  end;
+
+  //tests for IHttpResponse.ReasonPhrase. These use a plain http loopback server, so the status line can be anything.
+  [TestFixture]
+  TReasonPhraseTests = class
+  private
+    FServer : TLoopbackServer;
+    function Get : IHttpResponse;
+  public
+    [Setup]
+    procedure Setup;
+    [TearDown]
+    procedure TearDown;
+
+    [Test]
+    procedure CustomPhraseOn500;
+    [Test]
+    procedure StandardPhraseOn200;
+    [Test]
+    procedure EmptyPhraseWithTrailingSpace;
+    [Test]
+    procedure EmptyPhraseWithoutTrailingSpace;
+    [Test]
+    procedure PhraseWithColon;
+    [Test]
+    procedure LongPhraseIsNotCut;
+    [Test]
+    procedure PhraseIsFromTheResponseAfterAuthentication;
+    [Test]
+    procedure EmptyPhraseAfterAuthentication;
+    [Test]
+    procedure PhraseIsFromTheResponseAfterRedirect;
+    [Test]
+    procedure Utf8Phrase;
+    [Test]
+    procedure Latin1Phrase;
   end;
 
 implementation
@@ -1598,6 +1638,35 @@ begin
                       'Content-Type: text/html'#13#10);
   Assert.AreEqual('text/html', (response as IHttpResponse).ContentType);
   Assert.AreEqual<integer>(-1, (response as IHttpResponse).Headers.IndexOfName('GET /index.html'));
+end;
+
+//WINHTTP_QUERY_RAW_HEADERS_CRLF starts with the status line, and a reason phrase can contain ':'.
+procedure TResponseTests.ResponseStatusLineWithColonIsNotAHeader;
+var
+  response : IHttpResponseInternal;
+begin
+  response := THttpResponse.Create(0, '', '', '');
+  response.SetHeaders('HTTP/1.1 400 Parameter verification failed: newid'#13#10 +
+                      'Content-Type: text/plain'#13#10 +
+                      'X-Custom: abc'#13#10#13#10);
+  Assert.AreEqual<integer>(2, (response as IHttpResponse).Headers.Count, (response as IHttpResponse).Headers.Text);
+  Assert.AreEqual<integer>(-1, (response as IHttpResponse).Headers.IndexOfName('HTTP/1.1 400 Parameter verification failed'));
+  Assert.AreEqual('text/plain', (response as IHttpResponse).ContentType);
+  Assert.AreEqual('abc', (response as IHttpResponse).Headers.Values['X-Custom']);
+end;
+
+procedure TResponseTests.ReasonPhraseIsEmptyByDefault;
+var
+  response : IHttpResponseInternal;
+begin
+  response := THttpResponse.Create(500, '', '', '');
+  Assert.AreEqual('', (response as IHttpResponse).ReasonPhrase);
+  response.SetReasonPhrase('VM 100 is not running');
+  Assert.AreEqual('VM 100 is not running', (response as IHttpResponse).ReasonPhrase);
+  //setting the status code does not change it, and the reason phrase does not change ErrorMessage.
+  response.SetStatusCode(500);
+  Assert.AreEqual('VM 100 is not running', (response as IHttpResponse).ReasonPhrase);
+  Assert.AreEqual('Internal Server Error', (response as IHttpResponse).ErrorMessage);
 end;
 
 procedure TResponseTests.WrittenContentReadAsString;
@@ -2870,6 +2939,235 @@ begin
   end;
 end;
 
+//------------------------------------------------------------------------------
+// TReasonPhraseTests
+//------------------------------------------------------------------------------
+
+//shows each code unit of a string in hex, so a failure message shows what WinHTTP returned.
+function CodeUnits(const value : string) : string;
+var
+  i : integer;
+begin
+  result := '';
+  for i := 1 to Length(value) do
+    result := result + IntToHex(Ord(value[i]), 4) + ' ';
+end;
+
+procedure TReasonPhraseTests.Setup;
+begin
+  FServer := TLoopbackServer.Create(nil);
+end;
+
+procedure TReasonPhraseTests.TearDown;
+begin
+  FreeAndNil(FServer);
+end;
+
+function TReasonPhraseTests.Get: IHttpResponse;
+var
+  client : IHttpClient;
+begin
+  FServer.Start;
+  client := THttpClientFactory.CreateClient(FServer.BaseUri);
+  client.ResponseTimeout := 10000;
+  result := client.Get(client.CreateRequest('/test'));
+end;
+
+procedure TReasonPhraseTests.CustomPhraseOn500;
+var
+  response : IHttpResponse;
+begin
+  FServer.QueueResponse('HTTP/1.1 500 VM 100 is not running'#13#10'Content-Length: 13'#13#10#13#10'{"data":null}');
+  response := Get;
+  Assert.AreEqual<integer>(500, response.StatusCode);
+  Assert.AreEqual('VM 100 is not running', response.ReasonPhrase);
+  //ErrorMessage still comes from the table.
+  Assert.AreEqual('Internal Server Error', response.ErrorMessage);
+  Assert.AreEqual('{"data":null}', response.Response);
+end;
+
+procedure TReasonPhraseTests.StandardPhraseOn200;
+var
+  response : IHttpResponse;
+begin
+  response := Get; //the server's default response is 200 OK
+  Assert.AreEqual<integer>(200, response.StatusCode);
+  Assert.AreEqual('OK', response.ReasonPhrase);
+  Assert.AreEqual('', response.ErrorMessage);
+  Assert.AreEqual('ok', response.Response);
+end;
+
+procedure TReasonPhraseTests.EmptyPhraseWithTrailingSpace;
+var
+  response : IHttpResponse;
+begin
+  FServer.QueueResponse('HTTP/1.1 500 '#13#10'Content-Length: 4'#13#10#13#10'body');
+  response := Get;
+  Assert.AreEqual<integer>(500, response.StatusCode);
+  Assert.AreEqual('', response.ReasonPhrase, CodeUnits(response.ReasonPhrase));
+  Assert.AreEqual('Internal Server Error', response.ErrorMessage);
+  Assert.AreEqual('body', response.Response);
+end;
+
+procedure TReasonPhraseTests.EmptyPhraseWithoutTrailingSpace;
+var
+  response : IHttpResponse;
+begin
+  FServer.QueueResponse('HTTP/1.1 500'#13#10'Content-Length: 4'#13#10#13#10'body');
+  response := Get;
+  Assert.AreEqual<integer>(500, response.StatusCode);
+  Assert.AreEqual('', response.ReasonPhrase, CodeUnits(response.ReasonPhrase));
+  Assert.AreEqual('Internal Server Error', response.ErrorMessage);
+  Assert.AreEqual('body', response.Response);
+end;
+
+procedure TReasonPhraseTests.PhraseWithColon;
+var
+  response : IHttpResponse;
+begin
+  FServer.QueueResponse('HTTP/1.1 400 Parameter verification failed: newid'#13#10 +
+                        'Content-Type: application/json'#13#10 +
+                        'X-Test: abc'#13#10 +
+                        'Content-Length: 13'#13#10#13#10'{"data":null}');
+  response := Get;
+  Assert.AreEqual<integer>(400, response.StatusCode);
+  Assert.AreEqual('Parameter verification failed: newid', response.ReasonPhrase);
+  Assert.AreEqual<integer>(-1, response.Headers.IndexOfName('HTTP/1.1 400 Parameter verification failed'), response.Headers.Text);
+  Assert.AreEqual<integer>(3, response.Headers.Count, response.Headers.Text);
+  Assert.AreEqual('application/json', response.ContentType);
+  Assert.AreEqual('abc', response.Headers.Values['X-Test']);
+  Assert.AreEqual('13', response.Headers.Values['Content-Length']);
+end;
+
+procedure TReasonPhraseTests.LongPhraseIsNotCut;
+var
+  response : IHttpResponse;
+  phrase : string;
+  i : integer;
+begin
+  phrase := 'Start';
+  for i := 1 to 99 do
+    phrase := phrase + Format(' word%.5d', [i]); //10 characters each
+  phrase := phrase + ' End';
+  Assert.AreEqual<integer>(999, Length(phrase));
+  FServer.QueueResponse('HTTP/1.1 500 ' + AnsiString(phrase) + #13#10'Content-Length: 0'#13#10#13#10);
+  response := Get;
+  Assert.AreEqual<integer>(500, response.StatusCode);
+  Assert.AreEqual<integer>(Length(phrase), Length(response.ReasonPhrase));
+  Assert.AreEqual(phrase, response.ReasonPhrase);
+end;
+
+//the same response object is used for the 401 and the retry, so the 401 phrase must not stay.
+procedure TReasonPhraseTests.PhraseIsFromTheResponseAfterAuthentication;
+var
+  client : IHttpClient;
+  response : IHttpResponse;
+begin
+  FServer.QueueResponse('HTTP/1.1 401 Go away'#13#10'WWW-Authenticate: Basic realm="test"'#13#10'Content-Length: 6'#13#10#13#10'denied');
+  FServer.QueueResponse('HTTP/1.1 200 All good'#13#10'Content-Length: 2'#13#10#13#10'ok');
+  FServer.Start;
+  client := THttpClientFactory.CreateClient(FServer.BaseUri);
+  client.ResponseTimeout := 10000;
+  client.AuthType := THttpAuthType.Basic;
+  client.UserName := 'user';
+  client.Password := 'password';
+  response := client.Get(client.CreateRequest('/test'));
+  Assert.AreEqual<integer>(2, FServer.RequestCount);
+  Assert.AreEqual<integer>(200, response.StatusCode);
+  Assert.AreEqual('All good', response.ReasonPhrase);
+  Assert.AreEqual('', response.ErrorMessage);
+end;
+
+//the final response has no phrase, so the phrase of the 401 must be replaced with ''.
+procedure TReasonPhraseTests.EmptyPhraseAfterAuthentication;
+var
+  client : IHttpClient;
+  response : IHttpResponse;
+begin
+  FServer.QueueResponse('HTTP/1.1 401 Go away'#13#10'WWW-Authenticate: Basic realm="test"'#13#10'Content-Length: 6'#13#10#13#10'denied');
+  FServer.QueueResponse('HTTP/1.1 200'#13#10'Content-Length: 2'#13#10#13#10'ok');
+  FServer.Start;
+  client := THttpClientFactory.CreateClient(FServer.BaseUri);
+  client.ResponseTimeout := 10000;
+  client.AuthType := THttpAuthType.Basic;
+  client.UserName := 'user';
+  client.Password := 'password';
+  response := client.Get(client.CreateRequest('/test'));
+  Assert.AreEqual<integer>(2, FServer.RequestCount);
+  Assert.AreEqual<integer>(200, response.StatusCode);
+  Assert.AreEqual('', response.ReasonPhrase, CodeUnits(response.ReasonPhrase));
+end;
+
+//WinHTTP follows the redirect itself. The phrase is from the final response.
+procedure TReasonPhraseTests.PhraseIsFromTheResponseAfterRedirect;
+var
+  response : IHttpResponse;
+begin
+  FServer.QueueResponse('HTTP/1.1 302 Moved somewhere else'#13#10'Location: /final'#13#10'Content-Length: 0'#13#10#13#10);
+  FServer.QueueResponse('HTTP/1.1 503 Final answer'#13#10'Content-Length: 0'#13#10#13#10);
+  response := Get;
+  Assert.AreEqual<integer>(2, FServer.RequestCount);
+  Assert.IsTrue(ContainsStr(FServer.PlainReceived, 'GET /final '), FServer.PlainReceived);
+  Assert.AreEqual<integer>(503, response.StatusCode);
+  Assert.AreEqual('Final answer', response.ReasonPhrase);
+end;
+
+//decodes the bytes with the process ANSI code page, without failing on invalid bytes.
+function DecodeWithAnsiCodePage(const value : AnsiString) : string;
+var
+  len : integer;
+begin
+  result := '';
+  if value = '' then
+    exit;
+  len := MultiByteToWideChar(CP_ACP, 0, PAnsiChar(value), Length(value), nil, 0);
+  SetLength(result, len);
+  MultiByteToWideChar(CP_ACP, 0, PAnsiChar(value), Length(value), PWideChar(result), len);
+end;
+
+//The next two tests show what WinHTTP does with bytes above 127 in the reason phrase. Measured on Windows 11:
+//WinHTTP decodes the status line with the process ANSI code page (CP_ACP), not as UTF-8, and invalid bytes become
+//U+FFFD. With ACP 65001 (the "Use Unicode UTF-8" option) UTF-8 text is correct and ISO-8859-1 text is not. With ACP
+//1252 it is the other way round. The library does not convert the value.
+
+//G r o-umlaut sharp-s e, as UTF-8. Built from byte values so that no code page conversion changes them.
+procedure TReasonPhraseTests.Utf8Phrase;
+var
+  response : IHttpResponse;
+  utf8Phrase : AnsiString;
+  info : string;
+begin
+  utf8Phrase := AnsiString('Gr') + AnsiChar($C3) + AnsiChar($B6) + AnsiChar($C3) + AnsiChar($9F) + AnsiString('e');
+  FServer.QueueResponse('HTTP/1.1 500 ' + utf8Phrase + #13#10'Content-Length: 0'#13#10#13#10);
+  response := Get;
+  info := CodeUnits(response.ReasonPhrase) + 'ACP=' + IntToStr(GetACP);
+  Assert.AreEqual<integer>(500, response.StatusCode);
+  Assert.AreEqual(DecodeWithAnsiCodePage(utf8Phrase), response.ReasonPhrase, info);
+  if GetACP = CP_UTF8 then
+    Assert.AreEqual('Gr' + #$00F6 + #$00DF + 'e', response.ReasonPhrase, info)
+  else if GetACP = 1252 then
+    Assert.AreEqual('Gr' + #$00C3 + #$00B6 + #$00C3 + #$0178 + 'e', response.ReasonPhrase, info);
+end;
+
+//the same text as ISO-8859-1 bytes, which are not valid UTF-8.
+procedure TReasonPhraseTests.Latin1Phrase;
+var
+  response : IHttpResponse;
+  latin1Phrase : AnsiString;
+  info : string;
+begin
+  latin1Phrase := AnsiString('Gr') + AnsiChar($F6) + AnsiChar($DF) + AnsiString('e');
+  FServer.QueueResponse('HTTP/1.1 500 ' + latin1Phrase + #13#10'Content-Length: 0'#13#10#13#10);
+  response := Get;
+  info := CodeUnits(response.ReasonPhrase) + 'ACP=' + IntToStr(GetACP);
+  Assert.AreEqual<integer>(500, response.StatusCode);
+  Assert.AreEqual(DecodeWithAnsiCodePage(latin1Phrase), response.ReasonPhrase, info);
+  if GetACP = CP_UTF8 then
+    Assert.AreEqual('Gr' + #$FFFD + #$FFFD + 'e', response.ReasonPhrase, info)
+  else if GetACP = 1252 then
+    Assert.AreEqual('Gr' + #$00F6 + #$00DF + 'e', response.ReasonPhrase, info);
+end;
+
 initialization
   TDUnitX.RegisterTestFixture(TNetworkTests);
   TDUnitX.RegisterTestFixture(TUrlEncodeTests);
@@ -2882,5 +3180,6 @@ initialization
   TDUnitX.RegisterTestFixture(TClientTests);
   TDUnitX.RegisterTestFixture(TCertificatePinningTests);
   TDUnitX.RegisterTestFixture(TAuthenticationTests);
+  TDUnitX.RegisterTestFixture(TReasonPhraseTests);
   CoInitializeEx(nil, COINIT_APARTMENTTHREADED); //needed for winhttp.
 end.

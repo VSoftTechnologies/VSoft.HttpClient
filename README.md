@@ -8,6 +8,39 @@ Supports canceling requests via VSoft.CancellationToken (dependency).
 
 Works with Delphi XE2 or later.
 
+## ReasonPhrase and ErrorMessage
+
+Some servers put the error text in the reason phrase of the status line. Proxmox VE does this, and the body is often only `{"data":null}`:
+
+```
+HTTP/1.1 500 VM 100 is not running
+```
+
+`IHttpResponse` has two properties for this text:
+
+| Property | Value for the response above | Where it comes from |
+| --- | --- | --- |
+| `ReasonPhrase` | `VM 100 is not running` | The status line, as the server sent it |
+| `ErrorMessage` | `Internal Server Error` | A fixed table of standard texts for each status code. It is empty for a 2xx status |
+
+```delphi
+  response := client.Get(client.CreateRequest('/api2/json/nodes/pve/qemu/100/status/current'));
+  if response.StatusCode <> 200 then
+  begin
+    if response.ReasonPhrase <> '' then
+      raise Exception.Create(response.ReasonPhrase)
+    else
+      raise Exception.Create(response.ErrorMessage);
+  end;
+```
+
+* `ReasonPhrase` is empty when the server sent no reason phrase. HTTP/2 has no reason phrase, and an HTTP/1.1 server can send an empty one. It is never filled in from the table.
+* After a redirect, or after the request is sent again with credentials because of a 401 or 407, `ReasonPhrase` is from the final response.
+* WinHTTP decodes the status line with the ANSI code page of the process, not as UTF-8. Non-ASCII text is correct only when the server uses that code page. For example, UTF-8 text is correct when Windows uses code page 65001 ("Use Unicode UTF-8 for worldwide language support"), and is garbled with code page 1252.
+* `ErrorMessage` has not changed.
+
+`ReasonPhrase` was added in version 2.16.0. It is a new member of the `IHttpResponse` interface, so a class outside this library that implements `IHttpResponse`, for example a test double, must add `GetReasonPhrase`.
+
 ## Certificate pinning
 
 Use certificate pinning to talk to a server that has a self-signed certificate, without accepting every other certificate as well. Set `CertificateFingerprints` to the SHA-256 fingerprint of the certificate that you trust:

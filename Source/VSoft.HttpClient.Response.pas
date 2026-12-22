@@ -44,6 +44,7 @@ type
     procedure SetContent(const stream : TStream);
     procedure SetHeaders(const rawHeaders : string);
     procedure SetStatusCode(const value : integer);
+    procedure SetReasonPhrase(const value : string);
     procedure SetMaxResponseSize(const value : Int64);
     procedure WriteBuffer(const buffer : TBytes; const length : NativeInt);
     procedure FinalizeContent; //closes filestream;
@@ -56,6 +57,7 @@ type
     FStatusCode : integer;
     FFileName : string;
     FErrorMessage : string;
+    FReasonPhrase : string;
     FContentDisposition : IContentDisposition;
     FMaxResponseSize : Int64;
     FTotalBytesReceived : Int64;
@@ -72,6 +74,7 @@ type
     function GetContentLength: Int64;
     function GetContentDisposition : IContentDisposition;
     function GetErrorMessage: string;
+    function GetReasonPhrase : string;
     function HttpResultString : string;
     function IsSuccess : boolean;
     procedure SaveTo(const folderName :string; const fileName : string = '');
@@ -80,6 +83,7 @@ type
     procedure SetHeaders(const rawHeaders : string);
     procedure SetContent(const stream: TStream);
     procedure SetStatusCode(const value : integer);
+    procedure SetReasonPhrase(const value : string);
     procedure SetMaxResponseSize(const value : Int64);
     procedure WriteBuffer(const buffer : TBytes; const length : NativeInt);
     procedure FinalizeContent; //closes filestream;
@@ -168,6 +172,11 @@ end;
 function THttpResponse.GetErrorMessage: string;
 begin
   result := FErrorMessage;
+end;
+
+function THttpResponse.GetReasonPhrase: string;
+begin
+  result := FReasonPhrase;
 end;
 
 function THttpResponse.GetFileName: string;
@@ -359,6 +368,10 @@ begin
       sLine := sList.Strings[i];
       if CheckForMethodHeader(sLine) then
         continue;
+      //WINHTTP_QUERY_RAW_HEADERS_CRLF starts with the status line, and its reason phrase can contain ':'.
+      //A header name cannot contain '/', so no real header starts with 'HTTP/'.
+      if StartsText('HTTP/', sLine) then
+        continue;
       j := Pos(':', sLine);
       if j > 0 then
       begin
@@ -385,6 +398,11 @@ begin
     FErrorMessage := ''
   else
     FErrorMessage := HttpResultString;
+end;
+
+procedure THttpResponse.SetReasonPhrase(const value: string);
+begin
+  FReasonPhrase := value;
 end;
 
 procedure THttpResponse.SetMaxResponseSize(const value: Int64);

@@ -55,13 +55,20 @@ type
     function GetContentLength : Int64;
     function GetContentDisposition : IContentDisposition;
     function GetErrorMessage : string;
+    function GetReasonPhrase : string;
     procedure SaveTo(const folderName :string; const fileName : string = '');
 
     //common Response headers
     property ContentType : string read GetContentType;
     property ContentLength : Int64 read GetContentLength;
     property ContentDisposition : IContentDisposition read GetContentDisposition;
+    //the standard text for the status code, from a fixed table, eg 'Internal Server Error'. It is '' for a 2xx status.
+    //It is not the text the server sent - see ReasonPhrase for that.
     property ErrorMessage : string read GetErrorMessage;
+    //the reason phrase from the status line, exactly as the server sent it, eg 'VM 100 is not running' from
+    //'HTTP/1.1 500 VM 100 is not running'. It is '' when the server sent none: HTTP/2 has no reason phrase, and an
+    //HTTP/1.1 server can leave it empty. It is never filled in from the table that ErrorMessage uses.
+    property ReasonPhrase : string read GetReasonPhrase;
 
     property ResponseStream : TStream read GetResponseStream;
     property Response : string read GetResponse;

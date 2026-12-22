@@ -640,6 +640,32 @@ begin
     result := GetLastError;
 end;
 
+//Returns the reason phrase from the status line, or '' if there is none or it cannot be read. A failure here must
+//never fail the request, the reason phrase is only extra information.
+function QueryReasonPhrase(hRequest: HINTERNET) : string;
+var
+  bufferSize : DWORD;
+begin
+  result := '';
+  try
+    bufferSize := 0;
+    //with no buffer this fails with ERROR_INSUFFICIENT_BUFFER and gives the size in bytes, including the null.
+    if WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_TEXT, WINHTTP_HEADER_NAME_BY_INDEX, nil, bufferSize, WINHTTP_NO_HEADER_INDEX) then
+      exit; //nothing to read
+    if GetLastError <> ERROR_INSUFFICIENT_BUFFER then
+      exit; //eg ERROR_WINHTTP_HEADER_NOT_FOUND
+    if bufferSize <= SizeOf(Char) then
+      exit; //only room for the null, so the value is empty
+    SetLength(result, bufferSize div SizeOf(Char) - 1);
+    if not WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_TEXT, WINHTTP_HEADER_NAME_BY_INDEX, PChar(result), bufferSize, WINHTTP_NO_HEADER_INDEX) then
+      exit('');
+    //on success bufferSize is the length in bytes, without the null.
+    SetLength(result, bufferSize div SizeOf(Char));
+  except
+    result := '';
+  end;
+end;
+
 function THttpClient.OnHeadersAvailable(hRequest : HINTERNET;  dwInternetStatus: DWORD; lpvStatusInformation: Pointer;  dwStatusInformationLength: DWORD) : DWORD;
 var
   statusCode : DWORD;
@@ -651,6 +677,8 @@ begin
   if result <> ERROR_SUCCESS then
     exit;
   FResponse.SetStatusCode(statusCode);
+  //set it every time, also to '', because FResponse is used again when the request is sent again after a 401 or 407.
+  FResponse.SetReasonPhrase(QueryReasonPhrase(hRequest));
   if statusCode = HTTP_STATUS_PROXY_AUTH_REQ then
   begin
     result := HandleProxyAuthResponse(hRequest);
